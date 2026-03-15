@@ -1,0 +1,7 @@
+24th Feb 2026
+- Location data should be optional. (Done)
+- Check on the postpone / cancel errors. (Done)
+- Add in the service variation summary. (Done)
+- Add in the lat lon for the old coordinates in the map (Done)
+- Add in the calculators for the VCs for Distance and GPS. 
+- Add in a way to update the GPS of bus stops without changing link distance (Done)

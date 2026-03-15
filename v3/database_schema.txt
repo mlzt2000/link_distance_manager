@@ -1,0 +1,270 @@
+CREATE TABLE PLAP.PLAP_TWM_USERSPACE_BIS.BUS_STOPS_HISTORY (
+    -- Composite Primary Key
+    bus_stop_code       NUMBER(5,0) NOT NULL, -- Changed to NUMBER
+    effective_date      DATE NOT NULL,
+
+    -- Versioning Metadata
+    report_date         DATE NOT NULL,
+    version_num         NUMBER(38,0) NOT NULL,
+    description_of_change VARCHAR(255),
+    
+    -- Core Attributes
+    marker_id           NUMBER(4,0),          -- Changed to NUMBER
+    bus_stop_name       VARCHAR(100),
+    road_name           VARCHAR(100),
+    latitude            FLOAT,
+    longitude           FLOAT,
+
+    -- Feature Flags
+    has_pids            BOOLEAN DEFAULT FALSE,
+    has_indicator_light BOOLEAN DEFAULT FALSE,
+
+    -- Audit Trail
+    updated_by          VARCHAR(100),
+    updated_timestamp   TIMESTAMP DEFAULT CURRENT_TIMESTAMP(),
+
+    PRIMARY KEY (bus_stop_code, effective_date)
+);
+
+CREATE TABLE PLAP.PLAP_TWM_USERSPACE_BIS.BUS_STOP_LINKS_HISTORY (
+    -- Composite Primary Key
+    start_bus_stop_code NUMBER(5,0) NOT NULL,
+    end_bus_stop_code   NUMBER(5,0) NOT NULL,
+    effective_date      DATE NOT NULL,
+
+    -- Versioning Metadata
+    report_date         DATE NOT NULL,
+    version_num         NUMBER(38,0) NOT NULL,
+    description_of_change VARCHAR(255),
+
+    -- Renamed Distance Columns
+    fare_distance_km    NUMBER(10, 1), -- Formerly "1 d.p." (Used for fare stages)
+    physical_distance_km NUMBER(10, 3), -- Formerly "2/3 d.p." (Actual road length)
+
+    -- Audit Trail
+    updated_by          VARCHAR(100),
+    updated_timestamp   TIMESTAMP DEFAULT CURRENT_TIMESTAMP(),
+
+    PRIMARY KEY (start_bus_stop_code, end_bus_stop_code, effective_date)
+);
+
+CREATE OR REPLACE TABLE PLAP.PLAP_TWM_USERSPACE_BIS.BUS_SERVICES_HISTORY (
+    -- Composite Primary Key
+    service_internal_id VARCHAR(50) NOT NULL, 
+    effective_date      DATE NOT NULL,
+
+    -- Versioning Metadata
+    report_date         DATE NOT NULL,
+    version_num         NUMBER(38,0) NOT NULL,
+    description_of_change VARCHAR(255),
+    
+    -- Business Keys (The things that change)
+    service_num         NUMBER(10,0),
+    actual_service_num  VARCHAR(10),
+    direction           NUMBER(1,0),
+    variant             NUMBER(2,0),
+    operator_id         NUMBER(2,0),
+    package_id          NUMBER(2,0),
+    
+    -- Status (Soft Delete for withdrawn services)
+    is_service_active   BOOLEAN DEFAULT TRUE,
+
+    -- Audit Trail
+    updated_by          VARCHAR(100),
+    updated_timestamp   TIMESTAMP DEFAULT CURRENT_TIMESTAMP(),
+
+    PRIMARY KEY (service_internal_id, effective_date)
+);
+
+CREATE OR REPLACE TABLE PLAP.PLAP_TWM_USERSPACE_BIS.SERVICE_ROUTE_HISTORY (
+    -- Composite Primary Key
+    service_internal_id VARCHAR(50) NOT NULL,
+    sequence_num        NUMBER(3,0) NOT NULL,
+    effective_date      DATE NOT NULL,
+
+    -- Versioning Metadata
+    report_date         DATE,
+    description_of_change VARCHAR(255),
+    version_num         NUMBER(38,0),
+
+    -- Route Details
+    bus_stop_code       NUMBER(5,0) NOT NULL, -- Changed to NUMBER
+    fare_stage          NUMBER(4,1),
+
+    -- Active
+    active_flag         BOOLEAN,
+    
+    -- Audit Trail
+    updated_by          VARCHAR(100),
+    updated_timestamp   TIMESTAMP DEFAULT CURRENT_TIMESTAMP(),
+
+    PRIMARY KEY (service_internal_id, sequence_num, effective_date)
+);
+
+-- Staging table for relocations
+CREATE TABLE IF NOT EXISTS PLAP.PLAP_TWM_USERSPACE_BIS.STAGED_RELOCATIONS (
+    STAGE_ID VARCHAR(50) NOT NULL,
+    IMPLEMENTATION_DATE DATE,
+    REPORT_DATE DATE,
+    STOP_CODE NUMBER(5,0) NOT NULL,
+    STOP_NAME VARCHAR(100),
+    ROAD_NAME VARCHAR(100),
+    STATUS VARCHAR(20),
+    DISTANCE_CHANGE_RAW VARCHAR(100),
+    DOWNSTREAM_M FLOAT,
+    LATERAL_M FLOAT,
+    NEW_LATITUDE FLOAT,
+    NEW_LONGITUDE FLOAT,
+    SERVICES_AFFECTED VARCHAR(500),
+    
+    -- Current stop snapshot
+    CURRENT_STOP_NAME VARCHAR(100),
+    CURRENT_ROAD_NAME VARCHAR(100),
+    CURRENT_LATITUDE FLOAT,
+    CURRENT_LONGITUDE FLOAT,
+    CURRENT_HAS_PIDS BOOLEAN,
+    CURRENT_HAS_INDICATOR_LIGHT BOOLEAN,
+    CURRENT_MARKER_ID NUMBER(4,0),
+    
+    -- Audit
+    STAGED_BY VARCHAR(100),
+    STAGED_AT TIMESTAMP DEFAULT CURRENT_TIMESTAMP(),
+
+    -- State tracking: STAGED, COMMITTED, CANCELLED, POSTPONED
+    STATE VARCHAR(20) DEFAULT 'STAGED',
+    STATE_CHANGED_AT TIMESTAMP,
+    STATE_CHANGED_BY VARCHAR(100),
+    STATE_NOTES VARCHAR(500),
+    COMMITTED_REPORT_DATE DATE,
+    END_DATE DATE,
+    
+    PRIMARY KEY (STAGE_ID)
+);
+
+-- Migration hint (run once in Snowflake for existing deployments):
+-- ALTER TABLE PLAP.PLAP_TWM_USERSPACE_BIS.STAGED_RELOCATIONS ADD COLUMN END_DATE DATE;
+
+-- Staging table for remeasurements
+CREATE TABLE IF NOT EXISTS PLAP.PLAP_TWM_USERSPACE_BIS.STAGED_REMEASUREMENTS (
+    STAGE_ID VARCHAR(50) NOT NULL,
+    START_BUS_STOP_CODE NUMBER(5,0) NOT NULL,
+    END_BUS_STOP_CODE NUMBER(5,0) NOT NULL,
+    START_STOP_NAME VARCHAR(100),
+    END_STOP_NAME VARCHAR(100),
+    CURRENT_FARE_DIST FLOAT,
+    CURRENT_PHYS_DIST FLOAT,
+    NEW_DISTANCE FLOAT,
+    DISTANCE_CHANGE FLOAT,
+    EFFECTIVE_DATE DATE,
+    REPORT_DATE DATE,
+    DESCRIPTION_OF_CHANGE VARCHAR(500),
+    
+    -- Audit
+    STAGED_BY VARCHAR(100),
+    STAGED_AT TIMESTAMP DEFAULT CURRENT_TIMESTAMP(),
+
+    -- State tracking: STAGED, COMMITTED, CANCELLED, POSTPONED
+    STATE VARCHAR(20) DEFAULT 'STAGED',
+    STATE_CHANGED_AT TIMESTAMP,
+    STATE_CHANGED_BY VARCHAR(100),
+    STATE_NOTES VARCHAR(500),
+    COMMITTED_REPORT_DATE DATE,
+    
+    PRIMARY KEY (STAGE_ID)
+);
+
+CREATE TABLE PLAP.PLAP_TWM_USERSPACE_BIS.STAGED_SERVICE_VARIATIONS (
+    STAGE_ID VARCHAR(50) NOT NULL,
+    SERVICE_NUM VARCHAR(10) NOT NULL,
+    DIRECTION NUMBER(1,0) NOT NULL,
+    EFFECTIVE_DATE DATE,
+    REPORT_DATE DATE,
+    
+    -- Route data stored as JSON string
+    ROUTE_DATA VARCHAR(16777216),  -- Large enough for route JSON
+    
+    -- Staging audit
+    STAGED_BY VARCHAR(100),
+    STAGED_AT TIMESTAMP DEFAULT CURRENT_TIMESTAMP(),
+    
+    -- State tracking
+    STATE VARCHAR(20) DEFAULT 'STAGED',
+    STATE_CHANGED_AT TIMESTAMP,
+    STATE_CHANGED_BY VARCHAR(100),
+    STATE_NOTES VARCHAR(500),
+    COMMITTED_REPORT_DATE DATE,
+    
+    PRIMARY KEY (STAGE_ID)
+);
+
+CREATE OR REPLACE TABLE PLAP.PLAP_TWM_USERSPACE_BIS.SERVICE_TIMINGS_HISTORY (
+    SERVICE_INTERNAL_ID VARCHAR(50) NOT NULL,
+    
+    -- Day type: WEEKDAY, SATURDAY, SUNDAY_PH
+    DAY_TYPE VARCHAR(20) NOT NULL,
+    
+    -- First/Last bus timings (stored as TIME or VARCHAR for flexibility)
+    FIRST_BUS_TIME VARCHAR(5),  -- Format: HH:MM (e.g., "05:30")
+    LAST_BUS_TIME VARCHAR(5),   -- Format: HH:MM (e.g., "23:45")
+    
+    -- Headway timings in minutes
+    -- AM Peak: 06:30 - 08:30
+    AM_PEAK_HEADWAY_MIN NUMBER(3,0),
+    AM_PEAK_HEADWAY_MAX NUMBER(3,0),
+    
+    -- AM Off-Peak: 08:30 - 12:00
+    AM_OFF_PEAK_HEADWAY_MIN NUMBER(3,0),
+    AM_OFF_PEAK_HEADWAY_MAX NUMBER(3,0),
+    
+    -- PM Peak: 17:00 - 19:00
+    PM_PEAK_HEADWAY_MIN NUMBER(3,0),
+    PM_PEAK_HEADWAY_MAX NUMBER(3,0),
+    
+    -- PM Off-Peak: After 19:00
+    PM_OFF_PEAK_HEADWAY_MIN NUMBER(3,0),
+    PM_OFF_PEAK_HEADWAY_MAX NUMBER(3,0),
+    
+    -- Version control
+    EFFECTIVE_DATE DATE NOT NULL,
+    REPORT_DATE DATE NOT NULL,
+    VERSION_NUM NUMBER(3,0) NOT NULL,
+    
+    -- Audit
+    DESCRIPTION_OF_CHANGE VARCHAR(500),
+    UPDATED_BY VARCHAR(100),
+    UPDATED_TIMESTAMP TIMESTAMP DEFAULT CURRENT_TIMESTAMP(),
+    
+    PRIMARY KEY (SERVICE_INTERNAL_ID, DAY_TYPE, EFFECTIVE_DATE, VERSION_NUM)
+);
+
+CREATE TABLE PLAP.PLAP_TWM_USERSPACE_BIS.STAGED_STOP_LOCATION_UPDATES (
+    STAGE_ID VARCHAR(50) NOT NULL,
+    STOP_CODE NUMBER(5,0) NOT NULL,
+    
+    -- Current location snapshot
+    CURRENT_STOP_NAME VARCHAR(100),
+    CURRENT_ROAD_NAME VARCHAR(100),
+    CURRENT_LATITUDE FLOAT,
+    CURRENT_LONGITUDE FLOAT,
+    
+    -- New location
+    NEW_LATITUDE FLOAT,
+    NEW_LONGITUDE FLOAT,
+    
+    -- Dates
+    EFFECTIVE_DATE DATE,
+    REPORT_DATE DATE,
+    
+    -- Staging audit
+    STAGED_BY VARCHAR(100),
+    STAGED_AT TIMESTAMP DEFAULT CURRENT_TIMESTAMP(),
+    
+    -- State tracking
+    STATE VARCHAR(20) DEFAULT 'STAGED',
+    STATE_CHANGED_AT TIMESTAMP,
+    STATE_CHANGED_BY VARCHAR(100),
+    STATE_NOTES VARCHAR(500),
+    COMMITTED_REPORT_DATE DATE,
+    
+    PRIMARY KEY (STAGE_ID)
+);
