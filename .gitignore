@@ -24,6 +24,9 @@ __pycache__/
 # *.sqlite
 # *.sqlite3
 
+# Data (local/generated, do not track)
+data/
+
 # OS
 .DS_Store
 Thumbs.db
