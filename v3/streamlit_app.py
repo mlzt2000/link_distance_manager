@@ -2584,6 +2584,7 @@ def generate_map_html(items, title="Bus Stop Coordinate Picker"):
         }}
         .tag-reloc {{ background: linear-gradient(135deg, #007bff, #0056b3); }}
         .tag-new {{ background: linear-gradient(135deg, #6f42c1, #5a32a3); }}
+        .tag-loc-update {{ background: linear-gradient(135deg, #fd7e14, #e8590c); }}
         
         /* Map markers */
         .huechange {{ filter: hue-rotate(120deg); }}
@@ -2776,6 +2777,39 @@ def generate_map_html(items, title="Bus Stop Coordinate Picker"):
                         `);
                     
                     // Dotted line between old and new
+                    if (item.old_lat && item.old_lon) {{
+                        L.polyline([[item.old_lat, item.old_lon], [item.new_lat, item.new_lon]], {{
+                            color: '#333',
+                            dashArray: '8, 8',
+                            weight: 2,
+                            opacity: 0.7
+                        }}).addTo(map);
+                    }}
+                }}
+            }}
+            
+            else if (item.type === 'Stop Location Update') {{
+                // Same as Relocation: current (red) and new (green) with optional line
+                if (item.old_lat && item.old_lon) {{
+                    markers[idx].old = L.marker([item.old_lat, item.old_lon], {{ icon: redIcon }})
+                        .addTo(map)
+                        .bindPopup(`
+                            <b>${{item.code}} - Current Location</b><br>
+                            ${{item.name}}<br>
+                            <small>${{item.road}}</small><br>
+                            <code>${{item.old_lat.toFixed(6)}}, ${{item.old_lon.toFixed(6)}}</code><br>
+                            <small style="color:#666;">${{item.info}}</small>
+                        `);
+                }}
+                if (item.has_coords && item.new_lat && item.new_lon) {{
+                    markers[idx].new = L.marker([item.new_lat, item.new_lon], {{ icon: greenIcon }})
+                        .addTo(map)
+                        .bindPopup(`
+                            <b>${{item.code}} - New Location</b><br>
+                            ${{item.name}}<br>
+                            <small>${{item.road}}</small><br>
+                            <code>${{item.new_lat.toFixed(6)}}, ${{item.new_lon.toFixed(6)}}</code>
+                        `);
                     if (item.old_lat && item.old_lon) {{
                         L.polyline([[item.old_lat, item.old_lon], [item.new_lat, item.new_lon]], {{
                             color: '#333',
@@ -3038,8 +3072,8 @@ def generate_map_html(items, title="Bus Stop Coordinate Picker"):
             const div = document.createElement('div');
             div.className = item.has_coords ? 'item complete' : 'item missing';
             
-            const tagClass = item.type === 'Relocation' ? 'tag-reloc' : 'tag-new';
-            const tagText = item.type === 'Relocation' ? 'Reloc' : 'New';
+            const tagClass = item.type === 'Relocation' ? 'tag-reloc' : (item.type === 'Stop Location Update' ? 'tag-loc-update' : 'tag-new');
+            const tagText = item.type === 'Relocation' ? 'Reloc' : (item.type === 'Stop Location Update' ? 'Update' : 'New');
             
             let coordsHtml = '';
             if (item.has_coords && item.new_lat && item.new_lon) {{
@@ -3156,6 +3190,66 @@ def build_map_items_from_service_variation(variation):
             'info': f"Service {variation['service_num']} Dir {variation['direction']}"
         })
     
+    return items
+
+def build_map_items_from_stop_codes(stop_codes, report_date):
+    """Build map items from a list of stop codes using stop details as of report_date."""
+    items = []
+    seen = set()
+    for raw in stop_codes:
+        try:
+            code = int(raw)
+        except (ValueError, TypeError):
+            continue
+        if code in seen:
+            continue
+        seen.add(code)
+        stop = get_stop_by_code(code, report_date)
+        if stop is None:
+            continue
+        lat = stop.get('LATITUDE')
+        lon = stop.get('LONGITUDE')
+        has_coords = lat is not None and lon is not None
+        items.append({
+            'code': code,
+            'name': stop.get('BUS_STOP_NAME', ''),
+            'road': stop.get('ROAD_NAME', ''),
+            'type': 'Relocation',
+            'old_lat': lat,
+            'old_lon': lon,
+            'new_lat': None,
+            'new_lon': None,
+            'has_coords': has_coords,
+            'dist': 0,
+            'info': 'As of report date'
+        })
+    return items
+
+def build_map_items_from_stop_location_updates(updates):
+    """Build map items list from staged stop location updates."""
+    items = []
+    for u in updates:
+        new_lat = u.get('new_latitude')
+        new_lon = u.get('new_longitude')
+        items.append({
+            'code': u['stop_code'],
+            'name': u.get('current_stop_name', ''),
+            'road': u.get('current_road_name', ''),
+            'type': 'Stop Location Update',
+            'old_lat': u.get('current_latitude'),
+            'old_lon': u.get('current_longitude'),
+            'new_lat': new_lat,
+            'new_lon': new_lon,
+            'has_coords': new_lat is not None and new_lon is not None,
+            'dist': 0,
+            'info': 'Location update'
+        })
+    return items
+
+def build_editor_combined_map_items(relocations, stop_location_updates):
+    """Combine relocation and stop location update items for the editor map."""
+    items = build_map_items_from_relocations(relocations or [])
+    items.extend(build_map_items_from_stop_location_updates(stop_location_updates or []))
     return items
 
 # -----------------------------------------------------------------------------
@@ -3793,6 +3887,39 @@ if app_mode == "Network Explorer":
                                 "Report Date": st.column_config.DateColumn()
                             }
                         )
+        
+        st.divider()
+        st.subheader("🗺️ Stop Map")
+        st.caption("Enter stop codes below to generate a map of their locations as of the selected report date.")
+        
+        stop_map_input = st.text_area(
+            "Stop codes (comma- or newline-separated)",
+            height=100,
+            placeholder="e.g., 51031, 51021",
+            key="explorer_stops_stop_map_codes"
+        )
+        stop_map_codes = []
+        if stop_map_input:
+            for part in stop_map_input.replace(",", " ").split():
+                try:
+                    stop_map_codes.append(int(part.strip()))
+                except ValueError:
+                    pass
+            stop_map_codes = list(dict.fromkeys(stop_map_codes))
+        if stop_map_codes:
+            stop_map_items = build_map_items_from_stop_codes(stop_map_codes, selected_report_date)
+            if stop_map_items:
+                st.metric("Stops on map", len(stop_map_items))
+                stop_map_html = generate_map_html(stop_map_items, title="Stops Map")
+                st.download_button(
+                    label="Download Map (HTML)",
+                    data=stop_map_html,
+                    file_name="stops_map.html",
+                    mime="text/html",
+                    key="explorer_stops_stop_map_dl"
+                )
+            else:
+                st.info("No valid stops found for this report date.")
     
     # =========================================================================
     # LINKS EXPLORER
@@ -4258,10 +4385,11 @@ if app_mode == "Network Explorer":
     elif view_mode == "Tools":
         st.title("🛠️ Network Tools")
         
-        tab_converter, tab_distance, tab_lookup = st.tabs([
+        tab_converter, tab_distance, tab_lookup, tab_stop_map = st.tabs([
             "🧮 Coordinate Converter",
             "📏 Distance Calculator",
-            "🔍 Quick Lookup"
+            "🔍 Quick Lookup",
+            "🗺️ Stop Map"
         ])
         
         # -----------------------------------------------------------------
@@ -4633,6 +4761,50 @@ if app_mode == "Network Explorer":
                         else:
                             st.error(f"Service {lookup_svc} Dir {lookup_dir} not found")
 
+        # -----------------------------------------------------------------
+        # STOP MAP TAB
+        # -----------------------------------------------------------------
+        with tab_stop_map:
+            st.subheader("Map stops by list")
+            st.caption(f"Stops are shown as of Report Date: **{selected_report_date}**")
+            
+            stop_codes_input = st.text_area(
+                "Stop codes (comma- or newline-separated)",
+                height=120,
+                placeholder="e.g., 51031, 51021\n53011",
+                key="explorer_tools_stop_map_codes"
+            )
+            
+            parsed_codes = []
+            if stop_codes_input:
+                for part in stop_codes_input.replace(",", " ").split():
+                    try:
+                        parsed_codes.append(int(part.strip()))
+                    except ValueError:
+                        pass
+                parsed_codes = list(dict.fromkeys(parsed_codes))
+            
+            if parsed_codes:
+                map_items = build_map_items_from_stop_codes(parsed_codes, selected_report_date)
+                found = len(map_items)
+                missing = len(parsed_codes) - found
+                if missing > 0:
+                    st.warning(f"{missing} stop(s) not found for this report date.")
+                if map_items:
+                    st.metric("Stops on map", found)
+                    html_content = generate_map_html(map_items, title="Stops Map")
+                    st.download_button(
+                        label="Download Map (HTML)",
+                        data=html_content,
+                        file_name="stops_map.html",
+                        mime="text/html",
+                        key="explorer_tools_stop_map_dl"
+                    )
+                else:
+                    st.info("No valid stops to display.")
+            else:
+                st.info("Enter at least one stop code to generate the map.")
+
 # -----------------------------------------------------------------------------
 # 10. NETWORK EDITOR
 # -----------------------------------------------------------------------------
@@ -4846,38 +5018,35 @@ elif app_mode == "Network Editor":
                             st.rerun()
                         else:
                             st.error(err)
-        if staged:
+        staged_loc_updates_rel = [u for u in load_staged_stop_location_updates(states=states_to_show) if u.get('state') == 'STAGED']
+        map_items = build_editor_combined_map_items(staged, staged_loc_updates_rel)
+        if map_items:
             st.divider()
             st.subheader("🗺️ Map View")
+            # Count missing
+            missing_count = sum(1 for item in map_items if not item['has_coords'])
+            complete_count = len(map_items) - missing_count
             
-            # Build map items
-            map_items = build_map_items_from_relocations(staged)
+            col1, col2, col3 = st.columns([1, 1, 2])
+            col1.metric("Missing Coords", missing_count)
+            col2.metric("Complete", complete_count)
             
-            if map_items:
-                # Count missing
-                missing_count = sum(1 for item in map_items if not item['has_coords'])
-                complete_count = len(map_items) - missing_count
+            with col3:
+                # Generate HTML
+                html_content = generate_map_html(
+                    map_items,
+                    title="Bus Stop Relocations - Coordinate Picker"
+                )
                 
-                col1, col2, col3 = st.columns([1, 1, 2])
-                col1.metric("Missing Coords", missing_count)
-                col2.metric("Complete", complete_count)
-                
-                with col3:
-                    # Generate HTML
-                    html_content = generate_map_html(
-                        map_items, 
-                        title="Bus Stop Relocations - Coordinate Picker"
-                    )
-                    
-                    st.download_button(
-                        label="📥 Download Map (HTML)",
-                        data=html_content,
-                        file_name="relocation_map.html",
-                        mime="text/html",
-                        help="Download and open in browser to pick coordinates"
-                    )
-                
-                st.caption("💡 Download the map, open in your browser, click to pick coordinates, then paste back here.")
+                st.download_button(
+                    label="📥 Download Map (HTML)",
+                    data=html_content,
+                    file_name="relocation_map.html",
+                    mime="text/html",
+                    help="Download and open in browser to pick coordinates"
+                )
+            
+            st.caption("💡 Download the map, open in your browser, click to pick coordinates, then paste back here.")
         
         # Commit preview for this report (same content as Commit Changes → Relocations tab)
         st.divider()
@@ -5389,6 +5558,28 @@ elif app_mode == "Network Editor":
                             for u in cancelled_updates:
                                 st.markdown(f"**Stop {u['stop_code']}** - {u['current_stop_name']} | {u['state_notes'] or 'Cancelled'}")
         
+        # Map View (relocations + stop location updates)
+        staged_relocs_loc = [r for r in load_staged_relocations(selected_report_date, states=states_to_show) if r.get('state') == 'STAGED']
+        loc_map_items = build_editor_combined_map_items(staged_relocs_loc, staged_updates)
+        if loc_map_items:
+            st.divider()
+            st.subheader("🗺️ Map View")
+            loc_missing = sum(1 for item in loc_map_items if not item['has_coords'])
+            loc_complete = len(loc_map_items) - loc_missing
+            col1, col2, col3 = st.columns([1, 1, 2])
+            col1.metric("Missing Coords", loc_missing)
+            col2.metric("Complete", loc_complete)
+            with col3:
+                loc_html = generate_map_html(loc_map_items, title="Relocations & Stop Location Updates - Coordinate Picker")
+                st.download_button(
+                    label="📥 Download Map (HTML)",
+                    data=loc_html,
+                    file_name="relocation_and_location_updates_map.html",
+                    mime="text/html",
+                    key="stop_loc_update_map_dl"
+                )
+            st.caption("💡 Download the map, open in your browser, click to pick coordinates, then paste back here.")
+        
         # Commit preview for this report (same content as Commit Changes → Location Updates tab)
         st.divider()
         st.subheader("📋 Commit preview for this report")
@@ -5399,11 +5590,12 @@ elif app_mode == "Network Editor":
     elif edit_mode == "Tools":
         st.title("🛠️ Network Tools")
         
-        tab_converter, tab_distance, tab_link_distance, tab_lookup = st.tabs([
+        tab_converter, tab_distance, tab_link_distance, tab_lookup, tab_coord_map = st.tabs([
             "🧮 Coordinate Converter",
             "📏 Distance Calculator",
             "🔗 Link Distance Calculator",
-            "🔍 Quick Lookup"
+            "🔍 Quick Lookup",
+            "🗺️ Coordinate Map"
         ])
         
         # -----------------------------------------------------------------
@@ -6057,6 +6249,33 @@ elif app_mode == "Network Editor":
                                 st.caption(f"**Route:** {len(route)} stops | {route.iloc[0]['BUS_STOP_NAME']} → {route.iloc[-1]['BUS_STOP_NAME']}")
                         else:
                             st.error(f"Service {lookup_svc} Dir {lookup_dir} not found")
+
+        # -----------------------------------------------------------------
+        # COORDINATE MAP TAB
+        # -----------------------------------------------------------------
+        with tab_coord_map:
+            st.subheader("Coordinate Map (Relocations & Stop Location Updates)")
+            editor_staged_rel = [r for r in load_staged_relocations(selected_report_date, states=states_to_show) if r.get('state') == 'STAGED']
+            editor_staged_loc = [u for u in load_staged_stop_location_updates(states=states_to_show) if u.get('state') == 'STAGED']
+            editor_map_items = build_editor_combined_map_items(editor_staged_rel, editor_staged_loc)
+            if editor_map_items:
+                ed_missing = sum(1 for item in editor_map_items if not item['has_coords'])
+                ed_complete = len(editor_map_items) - ed_missing
+                col1, col2, col3 = st.columns([1, 1, 2])
+                col1.metric("Missing Coords", ed_missing)
+                col2.metric("Complete", ed_complete)
+                with col3:
+                    editor_html = generate_map_html(editor_map_items, title="Relocations & Stop Location Updates - Coordinate Picker")
+                    st.download_button(
+                        label="Download Map (HTML)",
+                        data=editor_html,
+                        file_name="relocation_and_location_updates_map.html",
+                        mime="text/html",
+                        key="editor_tools_map_dl"
+                    )
+                st.caption("Download the map, open in your browser, click to pick coordinates, then paste back into Relocation or Stop Location Update.")
+            else:
+                st.info("No staged relocations or stop location updates to display. Add some in Relocation or Stop Location Update first.")
 
 elif app_mode == "Commit Changes":
     st.title("📤 Commit Changes")
