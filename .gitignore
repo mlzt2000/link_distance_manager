@@ -26,7 +26,20 @@ __pycache__/
 
 # Data (local/generated, do not track)
 data/
+bus_network_v2.db
+
+# v3: database and generated/transfer txt files (keep requirements.txt)
+v3/*.db
+v3/streamlit_app.txt
+v3/db_backend.txt
+v3/database_schema.txt
+v3/todo.txt
 
 # OS
 .DS_Store
 Thumbs.db
+
+# Text files for transferring to WOG
+streamlit_app.txt
+db_backend.txt
+database_schema.txt

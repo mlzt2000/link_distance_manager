@@ -214,6 +214,19 @@ def init_database(db_path=None) -> None:
         )
     """)
 
+    # APP_USERS (account management: login and roles)
+    cur.execute("DROP TABLE IF EXISTS APP_USERS")
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS APP_USERS (
+            USERNAME TEXT NOT NULL PRIMARY KEY,
+            PASSWORD_HASH TEXT NOT NULL,
+            ROLE TEXT NOT NULL CHECK (ROLE IN ('viewer', 'editor', 'manager', 'admin')),
+            CREATED_AT TEXT DEFAULT (datetime('now')),
+            CREATED_BY TEXT,
+            IS_ACTIVE INTEGER DEFAULT 1
+        )
+    """)
+
     # STAGED_STOP_LOCATION_UPDATES
     cur.execute("""
         CREATE TABLE IF NOT EXISTS STAGED_STOP_LOCATION_UPDATES (
@@ -248,6 +261,20 @@ def init_database(db_path=None) -> None:
         cur.execute(
             f"CREATE INDEX IF NOT EXISTS idx_{table}_{cols} ON {table}({cols})"
         )
+
+    # Seed default admin if no users exist (change default password after first login)
+    cur.execute("SELECT COUNT(*) FROM APP_USERS")
+    if cur.fetchone()[0] == 0:
+        try:
+            from auth import hash_password
+            default_hash = hash_password("admin123")
+            cur.execute(
+                "INSERT INTO APP_USERS (USERNAME, PASSWORD_HASH, ROLE) VALUES (?, ?, ?)",
+                ("admin", default_hash, "admin"),
+            )
+        except Exception:
+            # If passlib not installed or hash fails, skip seed; admin can be added later
+            pass
 
     conn.commit()
     conn.close()

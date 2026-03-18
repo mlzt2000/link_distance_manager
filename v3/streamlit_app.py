@@ -30,7 +30,27 @@ if use_sqlite():
     init_database(get_sqlite_path())
 
 # -----------------------------------------------------------------------------
-# 2. CONSTANTS & MAPPINGS
+# 2. LOGIN GATE
+# -----------------------------------------------------------------------------
+from auth import authenticate
+
+if "user" not in st.session_state:
+    st.title("Bus Network Manager — Sign in")
+    with st.form("login_form"):
+        un = st.text_input("Username")
+        pw = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Sign in")
+    if submitted and un and pw:
+        user = authenticate(session, un.strip(), pw)
+        if user:
+            st.session_state.user = user
+            st.rerun()
+        else:
+            st.error("Invalid username or password.")
+    st.stop()
+
+# -----------------------------------------------------------------------------
+# 3. CONSTANTS & MAPPINGS
 # -----------------------------------------------------------------------------
 
 OPERATOR_MAP = {16: "SBST", 17: "SMRT", 26: "TTS", 27: "GAS"}
@@ -3257,44 +3277,27 @@ def build_editor_combined_map_items(relocations, stop_location_updates):
 # -----------------------------------------------------------------------------
 st.sidebar.title("🚌 Network Manager")
 
-# App mode selection - Admin shows as locked/unlocked
-if 'admin_unlocked' not in st.session_state:
-    st.session_state.admin_unlocked = False
-
-# Mode options
-mode_options = ["Network Explorer", "Network Editor", "Commit Changes"]
-if st.session_state.admin_unlocked:
-    mode_options[3] = "🔓 Admin"
+# Role-based mode options
+_role = st.session_state.user["role"]
+if _role == "viewer":
+    mode_options = ["Network Explorer"]
+elif _role == "editor":
+    mode_options = ["Network Explorer", "Network Editor"]
+elif _role == "manager":
+    mode_options = ["Network Explorer", "Network Editor", "Commit Changes"]
+else:
+    mode_options = ["Network Explorer", "Network Editor", "Commit Changes", "Admin"]
 
 app_mode = st.sidebar.radio("Select Mode:", mode_options)
 
-# Handle Admin mode
-if app_mode in ["🔒 Admin", "🔓 Admin"]:
-    if not st.session_state.admin_unlocked:
-        st.sidebar.divider()
-        st.sidebar.subheader("🔐 Admin Access")
-        admin_password = st.sidebar.text_input("Enter Password:", type="password", key="admin_pwd")
-        
-        if st.sidebar.button("Unlock", key="admin_unlock_btn"):
-            if admin_password == "admin123":  # Change this to your preferred secret
-                st.session_state.admin_unlocked = True
-                st.rerun()
-            else:
-                st.sidebar.error("❌ Incorrect password")
-    else:
-        st.sidebar.divider()
-        st.sidebar.success("🔓 Admin Mode Active")
-        
-        admin_entity = st.sidebar.radio(
-            "Edit Entity:",
-            ["Stops", "Links", "Services", "Routes", "Service Timings"],
-            key="admin_entity"
-        )
-        
-        if st.sidebar.button("🔒 Lock Admin", key="admin_lock_btn"):
-            st.session_state.admin_unlocked = False
-            st.rerun()
-
+# Admin mode: entity selection (only for admin role)
+if app_mode == "Admin":
+    st.sidebar.divider()
+    admin_entity = st.sidebar.radio(
+        "Edit Entity:",
+        ["User management", "Stops", "Links", "Services", "Routes", "Service Timings"],
+        key="admin_entity"
+    )
 elif app_mode == "Network Explorer":
     selected_report_date = st.sidebar.date_input("View as of Report Date", get_next_report_date())
     view_mode = st.sidebar.radio("View Entity:", ["Stops", "Links", "Changes", "Tools"])
@@ -3374,10 +3377,15 @@ elif app_mode == "Commit Changes":
         st.sidebar.caption("No previous report (first report)")
         previous_report_date = date(1900, 1, 1)
 
-# User ID (always shown)
+# Logged-in user and logout
 st.sidebar.divider()
-user_id = st.sidebar.text_input("User ID", "admin_user")
-
+user_id = st.session_state.user["username"]
+st.sidebar.caption(f"Signed in as **{user_id}** ({_role})")
+if st.sidebar.button("Logout", key="logout_btn"):
+    del st.session_state["user"]
+    if "admin_unlocked" in st.session_state:
+        del st.session_state["admin_unlocked"]
+    st.rerun()
 st.sidebar.divider()
 
 # SVY21 Converter in sidebar
@@ -4810,2263 +4818,2244 @@ if app_mode == "Network Explorer":
 # -----------------------------------------------------------------------------
 elif app_mode == "Network Editor":
 
-    # Build states list from sidebar checkboxes
-    states_to_show = []
-    if show_staged:
-        states_to_show.append('STAGED')
-    if show_committed:
-        states_to_show.append('COMMITTED')
-    if show_postponed:
-        states_to_show.append('POSTPONED')
-    if show_cancelled:
-        states_to_show.append('CANCELLED')
-    
-    if not states_to_show:
-        states_to_show = ['STAGED']
-    
-    if edit_mode == "Relocation":
-        st.title("🚏 Bus Stop Relocation")
-
-        # Warning configuration (session-scoped)
-        warning_key = "relocation_end_warning_days"
-        default_warning_days = RELOCATION_END_WARNING_DEFAULT_DAYS
-        current_warning_days = st.session_state.get(warning_key, default_warning_days)
-        with st.expander("Warning settings", expanded=False):
-            days_value = st.number_input(
-                "Warn when end date is within N days",
-                min_value=1,
-                max_value=90,
-                value=int(current_warning_days),
-                step=1,
-                help="Controls when warnings appear for Interim/Temporary relocations with approaching end dates.",
-            )
-            st.session_state[warning_key] = int(days_value)
-        warning_days = int(st.session_state[warning_key])
-        
-        # Load all selected states
-        all_relocations = load_staged_relocations(selected_report_date, states=states_to_show)
-
-        # High-level warnings for end dates
-        missing_end_date = [
-            r for r in all_relocations
-            if (r.get('status') in ('Interim', 'Temporary'))
-            and (r.get('state') not in ('POSTPONED', 'CANCELLED'))
-            and not r.get('end_date')
-        ]
-        if missing_end_date:
-            stops_str = ", ".join(str(r['stop_code']) for r in missing_end_date)
-            st.warning(f"{len(missing_end_date)} Interim/Temporary relocation(s) have no End Date set: {stops_str}")
-
-        ending_soon, overdue = get_relocations_ending_soon(all_relocations, warning_days)
-        if ending_soon:
-            stops_str = ", ".join(f"{r['stop_code']} ({r['end_date']})" for r in ending_soon)
-            st.info(f"{len(ending_soon)} Interim/Temporary relocation(s) have end dates within {warning_days} day(s): {stops_str}")
-        if overdue:
-            stops_str = ", ".join(f"{r['stop_code']} ({r['end_date']})" for r in overdue)
-            st.warning(f"{len(overdue)} Interim/Temporary relocation(s) have end dates in the past: {stops_str}")
-        
-        # Separate by state and sort each group by effective date then stop code
-        staged = sorted(
-            [r for r in all_relocations if r['state'] == 'STAGED'],
-            key=_relocation_sort_key
-        )
-        committed = sorted(
-            [r for r in all_relocations if r['state'] == 'COMMITTED'],
-            key=_relocation_sort_key
-        )
-        postponed = sorted(
-            [r for r in all_relocations if r['state'] == 'POSTPONED'],
-            key=_relocation_sort_key
-        )
-        cancelled = sorted(
-            [r for r in all_relocations if r['state'] == 'CANCELLED'],
-            key=_relocation_sort_key
-        )
-        
-        # Show non-staged records (read-only)
-        if committed or postponed or cancelled:
-            st.subheader("📜 Change History")
+    _can_editor = st.session_state.user["role"] in ("editor", "manager", "admin")
+    if not _can_editor:
+        st.warning("Access denied. You do not have permission to use Network Editor.")
+    if _can_editor:
+            # Build states list from sidebar checkboxes
+            states_to_show = []
+            if show_staged:
+                states_to_show.append('STAGED')
+            if show_committed:
+                states_to_show.append('COMMITTED')
+            if show_postponed:
+                states_to_show.append('POSTPONED')
+            if show_cancelled:
+                states_to_show.append('CANCELLED')
             
-            tabs = []
-            tab_names = []
+            if not states_to_show:
+                states_to_show = ['STAGED']
             
-            if committed:
-                tab_names.append(f"✅ Committed ({len(committed)})")
-            if postponed:
-                tab_names.append(f"⏸️ Postponed ({len(postponed)})")
-            if cancelled:
-                tab_names.append(f"❌ Cancelled ({len(cancelled)})")
-            
-            if tab_names:
-                tabs = st.tabs(tab_names)
-                tab_idx = 0
-                
-                if committed:
-                    with tabs[tab_idx]:
-                        display_relocation_history(committed, 'COMMITTED')
-                    tab_idx += 1
-                
-                if postponed:
-                    with tabs[tab_idx]:
-                        display_relocation_history(postponed, 'POSTPONED')
-                        # Allow reactivating postponed items
-                        st.divider()
-                        st.caption("**Reactivate postponed items:**")
-                        for rel in postponed:
-                            col1, col2 = st.columns([3, 1])
-                            with col1:
-                                st.text(f"Stop {rel['stop_code']} - {rel['stop_name']}")
-                            with col2:
-                                if st.button("📝 Reactivate", key=f"reactivate_rel_{rel['id']}"):
-                                    success, err = update_relocation_state(rel['id'], 'STAGED', user_id, "Reactivated from postponed")
-                                    if success:
-                                        st.success("Reactivated!")
-                                        st.rerun()
-                                    else:
-                                        st.error(err)
-                    tab_idx += 1
-                
-                if cancelled:
-                    with tabs[tab_idx]:
-                        display_relocation_history(cancelled, 'CANCELLED')
-            
-            st.divider()
+            if edit_mode == "Relocation":
+                st.title("🚏 Bus Stop Relocation")
         
-        # Staged items (editable)
-        st.subheader(f"📝 Staged Relocations ({len(staged)})")
-        st.markdown("**Add/edit relocations.** Link changes calculated automatically.")
-        st.caption(
-            "⚠️ Relocations showing a warning icon may have missing optional data "
-            "(coordinates or end date) or large link distance adjustments. "
-            "Review these warnings before committing. "
-            "💡 Go to **Commit Changes** mode to commit staged changes."
-        )
-        
-        edited_df = st.data_editor(
-            staged_relocations_to_df(staged),
-            num_rows="dynamic",
-            width='stretch',
-            key="rel_editor",
-            column_config=get_relocation_editor_config()
-        )
-        
-        col1, col2, col3, col4 = st.columns([1, 1, 1, 1])
-        
-        with col1:
-            if st.button("🗑️ Clear All", type="secondary"):
-                session.sql(f"DELETE FROM {SCHEMA_PATH}.STAGED_RELOCATIONS WHERE STATE = 'STAGED'").collect()
-                st.rerun()
-        
-        with col2:
-            if st.button("↩️ Revert"):
-                st.rerun()
-        
-        with col3:
-            if st.button("💾 Save", type="primary"):
-                if edited_df.empty or edited_df['Stop Code'].isna().all():
-                    session.sql(f"DELETE FROM {SCHEMA_PATH}.STAGED_RELOCATIONS WHERE STATE = 'STAGED'").collect()
-                    st.success("Cleared")
-                    st.rerun()
-                else:
-                    records, errors = process_relocation_df(edited_df, selected_report_date, user_id)
-                    if errors:
-                        for e in errors:
-                            st.error(e)
-                    else:
-                        success, err = save_staged_relocations(records)
-                        if success:
-                            st.success(f"Saved {len(records)}")
-                            st.rerun()
-                        else:
-                            st.error(err)
-        
-        # Postpone/Cancel actions for staged items
-        if staged:
-            st.divider()
-            st.subheader("⚡ Quick Actions")
-            
-            for rel in staged:
-                col1, col2, col3, col4 = st.columns([4, 1, 1, 1])
-                
-                with col1:
-                    is_complete, missing, warnings = check_relocation_complete(rel)
-                    
-                    if is_complete:
-                        status_icon = '⚠️' if warnings else '✅'
-                    else:
-                        status_icon = '❌'
-                    
-                    label = f"{status_icon} Stop {rel['stop_code']} - {rel['stop_name']}"
-                    if warnings:
-                        detail = "; ".join(warnings)
-                        st.text(f"{label}  |  Warnings: {detail}")
-                    else:
-                        st.text(label)
-                
-                with col2:
-                    if st.button("⏸️ Postpone", key=f"postpone_rel_{rel['id']}", help="Postpone indefinitely"):
-                        success, err = update_relocation_state(rel['id'], 'POSTPONED', user_id, "Postponed indefinitely")
-                        if success:
-                            st.rerun()
-                        else:
-                            st.error(err)
-                
-                with col3:
-                    if st.button("❌ Cancel", key=f"cancel_rel_{rel['id']}", help="Cancel this change"):
-                        success, err = update_relocation_state(rel['id'], 'CANCELLED', user_id, "Cancelled")
-                        if success:
-                            st.rerun()
-                        else:
-                            st.error(err)
-        staged_loc_updates_rel = [u for u in load_staged_stop_location_updates(states=states_to_show) if u.get('state') == 'STAGED']
-        map_items = build_editor_combined_map_items(staged, staged_loc_updates_rel)
-        if map_items:
-            st.divider()
-            st.subheader("🗺️ Map View")
-            # Count missing
-            missing_count = sum(1 for item in map_items if not item['has_coords'])
-            complete_count = len(map_items) - missing_count
-            
-            col1, col2, col3 = st.columns([1, 1, 2])
-            col1.metric("Missing Coords", missing_count)
-            col2.metric("Complete", complete_count)
-            
-            with col3:
-                # Generate HTML
-                html_content = generate_map_html(
-                    map_items,
-                    title="Bus Stop Relocations - Coordinate Picker"
-                )
-                
-                st.download_button(
-                    label="📥 Download Map (HTML)",
-                    data=html_content,
-                    file_name="relocation_map.html",
-                    mime="text/html",
-                    help="Download and open in browser to pick coordinates"
-                )
-            
-            st.caption("💡 Download the map, open in your browser, click to pick coordinates, then paste back here.")
-        
-        # Commit preview for this report (same content as Commit Changes → Relocations tab)
-        st.divider()
-        st.subheader("📋 Commit preview for this report")
-        _prev = get_previous_report_date_from_db(selected_report_date)
-        if _prev is not None:
-            if isinstance(_prev, str):
-                _prev = pd.to_datetime(_prev).date()
-            elif not isinstance(_prev, date):
-                _prev = pd.to_datetime(_prev).date()
-        else:
-            _prev = date(1900, 1, 1)
-        _eligible_rel, _pending_rel = get_staged_relocations_for_report(selected_report_date, _prev)
-        _warning_days = int(st.session_state.get("relocation_end_warning_days", RELOCATION_END_WARNING_DEFAULT_DAYS))
-        _render_commit_relocations(_eligible_rel, _pending_rel, _prev, selected_report_date, _warning_days)
-    
-    elif edit_mode == "Link Remeasurement":
-        st.title("🔗 Link Remeasurement")
-        
-        # Load all selected states
-        all_remeasurements = load_staged_remeasurements(states=states_to_show)
-        
-        # Separate by state and sort each group by effective date then link
-        staged = sorted(
-            [r for r in all_remeasurements if r['state'] == 'STAGED'],
-            key=_remeasurement_sort_key
-        )
-        committed = sorted(
-            [r for r in all_remeasurements if r['state'] == 'COMMITTED'],
-            key=_remeasurement_sort_key
-        )
-        postponed = sorted(
-            [r for r in all_remeasurements if r['state'] == 'POSTPONED'],
-            key=_remeasurement_sort_key
-        )
-        cancelled = sorted(
-            [r for r in all_remeasurements if r['state'] == 'CANCELLED'],
-            key=_remeasurement_sort_key
-        )
-        
-        # Show non-staged records (read-only)
-        if committed or postponed or cancelled:
-            st.subheader("📜 Change History")
-            
-            tabs = []
-            tab_names = []
-            
-            if committed:
-                tab_names.append(f"✅ Committed ({len(committed)})")
-            if postponed:
-                tab_names.append(f"⏸️ Postponed ({len(postponed)})")
-            if cancelled:
-                tab_names.append(f"❌ Cancelled ({len(cancelled)})")
-            
-            if tab_names:
-                tabs = st.tabs(tab_names)
-                tab_idx = 0
-                
-                if committed:
-                    with tabs[tab_idx]:
-                        display_remeasurement_history(committed, 'COMMITTED')
-                    tab_idx += 1
-                
-                if postponed:
-                    with tabs[tab_idx]:
-                        display_remeasurement_history(postponed, 'POSTPONED')
-                        # Allow reactivating postponed items
-                        st.divider()
-                        st.caption("**Reactivate postponed items:**")
-                        for r in postponed:
-                            col1, col2 = st.columns([3, 1])
-                            with col1:
-                                st.text(f"Link {r['start_code']} → {r['end_code']}")
-                            with col2:
-                                if st.button("📝 Reactivate", key=f"reactivate_rem_{r['id']}"):
-                                    success, err = update_remeasurement_state(r['id'], 'STAGED', user_id, "Reactivated from postponed")
-                                    if success:
-                                        st.success("Reactivated!")
-                                        st.rerun()
-                                    else:
-                                        st.error(err)
-                    tab_idx += 1
-                
-                if cancelled:
-                    with tabs[tab_idx]:
-                        display_remeasurement_history(cancelled, 'CANCELLED')
-            
-            st.divider()
-        
-        # Staged items (editable)
-        st.subheader(f"📝 Staged Remeasurements ({len(staged)})")
-        st.markdown("**Add/edit remeasurements.**")
-        st.caption(
-            "⚠️ Remeasurements with unusually large changes (more than 20% or more than 200 m) "
-            "will carry warnings into the Commit screen. Use the history and link details to "
-            "confirm the measurements before committing. "
-            "💡 Go to **Commit Changes** mode to commit staged changes."
-        )
-        
-        edited_df = st.data_editor(
-            staged_remeasurements_to_df(staged),
-            num_rows="dynamic",
-            width='stretch',
-            key="remeasure_editor",
-            column_config=get_remeasurement_editor_config()
-        )
-        
-        col1, col2, col3 = st.columns([1, 1, 2])
-        
-        with col1:
-            if st.button("🗑️ Clear All", type="secondary", key="clear_r"):
-                session.sql(f"DELETE FROM {SCHEMA_PATH}.STAGED_REMEASUREMENTS WHERE STATE = 'STAGED'").collect()
-                st.rerun()
-        
-        with col2:
-            if st.button("↩️ Revert", key="revert_r"):
-                st.rerun()
-        
-        with col3:
-            if st.button("💾 Save", type="primary", key="save_r"):
-                if edited_df.empty or edited_df['Link'].isna().all():
-                    session.sql(f"DELETE FROM {SCHEMA_PATH}.STAGED_REMEASUREMENTS WHERE STATE = 'STAGED'").collect()
-                    st.success("Cleared")
-                    st.rerun()
-                else:
-                    records, errors = process_remeasurement_df(edited_df, selected_report_date, user_id)
-                    if errors:
-                        for e in errors:
-                            st.error(e)
-                    else:
-                        success, err = save_staged_remeasurements(records)
-                        if success:
-                            st.success(f"Saved {len(records)}")
-                            st.rerun()
-                        else:
-                            st.error(err)
-        
-        # Postpone/Cancel actions for staged items
-        if staged:
-            st.divider()
-            st.subheader("⚡ Quick Actions")
-            
-            for r in staged:
-                col1, col2, col3 = st.columns([3, 1, 1])
-                
-                with col1:
-                    # Show basic warning flag inline if present
-                    status = "⚠️" if r.get("warnings") else "✅"
-                    warn_text = ""
-                    if r.get("warnings"):
-                        warn_text = " | " + "; ".join(r["warnings"])
-                    st.text(f"{status} Link {r['start_code']} → {r['end_code']}{warn_text}")
-                
-                with col2:
-                    if st.button("⏸️ Postpone", key=f"postpone_rem_{r['id']}", help="Postpone indefinitely"):
-                        success, err = update_remeasurement_state(r['id'], 'POSTPONED', user_id, "Postponed indefinitely")
-                        if success:
-                            st.rerun()
-                        else:
-                            st.error(err)
-                
-                with col3:
-                    if st.button("❌ Cancel", key=f"cancel_rem_{r['id']}", help="Cancel this change"):
-                        success, err = update_remeasurement_state(r['id'], 'CANCELLED', user_id, "Cancelled")
-                        if success:
-                            st.rerun()
-                        else:
-                            st.error(err)
-        
-        # Commit preview for this report (same content as Commit Changes → Remeasurements tab)
-        st.divider()
-        st.subheader("📋 Commit preview for this report")
-        _prev = get_previous_report_date_from_db(selected_report_date)
-        if _prev is not None:
-            if isinstance(_prev, str):
-                _prev = pd.to_datetime(_prev).date()
-            elif not isinstance(_prev, date):
-                _prev = pd.to_datetime(_prev).date()
-        else:
-            _prev = date(1900, 1, 1)
-        _eligible_rem, _pending_rem = get_staged_remeasurements_for_report(selected_report_date, _prev)
-        _render_commit_remeasurements(_eligible_rem, _pending_rem, _prev, selected_report_date)
-    
-    elif edit_mode == "Service Variation":
-        st.title("🚌 Service Variation")
-        st.caption("Add new bus stops and new links.")
-        
-        batch = get_sv_batch_draft()
-        route_data = (batch.get('route_data') or {}).copy() if batch else {}
-        new_stops = route_data.get('new_stops', [])
-        new_links = route_data.get('new_links', [])
-        
-        st.subheader("🆕 New Bus Stops")
-        st.caption("Add rows for new stops. Stop Code, Name, Road, coordinates, and Effective Date (required).")
-        edited_stops_df = st.data_editor(
-            service_variation_new_stops_to_df(new_stops),
-            num_rows="dynamic",
-            width='stretch',
-            key="sv_new_stops_editor",
-            column_config=get_sv_new_stops_editor_config()
-        )
-        
-        st.subheader("🔗 New Links")
-        st.caption("Link (e.g. 64601-64611), Distance (km), Description, and Effective Date. Same format as Link Remeasurement.")
-        edited_links_df = st.data_editor(
-            service_variation_new_links_to_df(new_links),
-            num_rows="dynamic",
-            width='stretch',
-            key="sv_new_links_editor",
-            column_config=get_sv_new_links_editor_config()
-        )
-        
-        col1, col2, col3, col4 = st.columns([1, 1, 1, 2])
-        with col1:
-            if st.button("🗑️ Clear New Stops", type="secondary", key="sv_clear_stops"):
-                new_route = {'new_stops': [], 'new_links': new_links}
-                all_dates = []
-                for L in new_links:
-                    if L.get('effective_date'):
-                        d = L['effective_date']
-                        all_dates.append(d if hasattr(d, 'year') else pd.to_datetime(d).date())
-                eff = min(all_dates) if all_dates else None
-                report_date_calc = calculate_report_date(eff) if eff else None
-                if batch:
-                    success, err = update_staged_service_variation({
-                        'id': batch['id'], 'effective_date': eff, 'report_date': report_date_calc, 'route_data': new_route
-                    })
-                else:
-                    success, err = save_staged_service_variation({
-                        'id': str(uuid.uuid4()), 'service_num': SV_BATCH_SERVICE_NUM, 'direction': 0,
-                        'effective_date': eff, 'report_date': report_date_calc, 'route_data': new_route,
-                        'staged_by': user_id, 'staged_at': pd.Timestamp.now().isoformat()
-                    })
-                if success:
-                    st.success("New stops cleared")
-                    st.rerun()
-                else:
-                    st.error(err or "Failed to clear")
-        with col2:
-            if st.button("🗑️ Clear New Links", type="secondary", key="sv_clear_links"):
-                new_route = {'new_stops': new_stops, 'new_links': []}
-                all_dates = []
-                for s in new_stops:
-                    if s.get('effective_date'):
-                        d = s['effective_date']
-                        all_dates.append(d if hasattr(d, 'year') else pd.to_datetime(d).date())
-                eff = min(all_dates) if all_dates else None
-                report_date_calc = calculate_report_date(eff) if eff else None
-                if batch:
-                    success, err = update_staged_service_variation({
-                        'id': batch['id'], 'effective_date': eff, 'report_date': report_date_calc, 'route_data': new_route
-                    })
-                else:
-                    success, err = save_staged_service_variation({
-                        'id': str(uuid.uuid4()), 'service_num': SV_BATCH_SERVICE_NUM, 'direction': 0,
-                        'effective_date': eff, 'report_date': report_date_calc, 'route_data': new_route,
-                        'staged_by': user_id, 'staged_at': pd.Timestamp.now().isoformat()
-                    })
-                if success:
-                    st.success("New links cleared")
-                    st.rerun()
-                else:
-                    st.error(err or "Failed to clear")
-        with col3:
-            if st.button("↩️ Revert", key="sv_batch_revert"):
-                st.rerun()
-        with col4:
-            if st.button("💾 Save", type="primary", key="sv_batch_save"):
-                new_stops_list, stop_errors = process_sv_new_stops_df(edited_stops_df)
-                new_links_list, link_errors = process_sv_new_links_df(edited_links_df, selected_report_date)
-                if stop_errors or link_errors:
-                    for e in stop_errors + link_errors:
-                        st.error(e)
-                else:
-                    route_data = {'new_stops': new_stops_list, 'new_links': new_links_list}
-                    # Derive batch effective_date from min of all stop/link dates (for eligibility and display)
-                    all_dates = []
-                    for s in new_stops_list:
-                        if s.get('effective_date'):
-                            d = s['effective_date']
-                            all_dates.append(d if hasattr(d, 'year') else pd.to_datetime(d).date())
-                    for L in new_links_list:
-                        if L.get('effective_date'):
-                            d = L['effective_date']
-                            all_dates.append(d if hasattr(d, 'year') else pd.to_datetime(d).date())
-                    effective_date = min(all_dates) if all_dates else None
-                    report_date_calc = calculate_report_date(effective_date) if effective_date else None
-                    if batch:
-                        updated = {
-                            'id': batch['id'],
-                            'effective_date': effective_date,
-                            'report_date': report_date_calc,
-                            'route_data': route_data
-                        }
-                        success, err = update_staged_service_variation(updated)
-                    else:
-                        new_var = {
-                            'id': str(uuid.uuid4()),
-                            'service_num': SV_BATCH_SERVICE_NUM,
-                            'direction': 0,
-                            'effective_date': effective_date,
-                            'report_date': report_date_calc,
-                            'route_data': route_data,
-                            'staged_by': user_id,
-                            'staged_at': pd.Timestamp.now().isoformat()
-                        }
-                        success, err = save_staged_service_variation(new_var)
-                    if success:
-                        st.success("Saved")
-                        st.rerun()
-                    else:
-                        st.error(err or "Save failed")
-        
-        # History: Committed, Postponed, Cancelled
-        all_variations = load_staged_service_variations(states=states_to_show)
-        committed_variations = [v for v in all_variations if v['state'] == 'COMMITTED']
-        postponed_variations = [v for v in all_variations if v['state'] == 'POSTPONED']
-        cancelled_variations = [v for v in all_variations if v['state'] == 'CANCELLED']
-        if committed_variations or postponed_variations or cancelled_variations:
-            st.divider()
-            st.subheader("📜 History")
-            tab_names = []
-            if committed_variations:
-                tab_names.append(f"✅ Committed ({len(committed_variations)})")
-            if postponed_variations:
-                tab_names.append(f"⏸️ Postponed ({len(postponed_variations)})")
-            if cancelled_variations:
-                tab_names.append(f"❌ Cancelled ({len(cancelled_variations)})")
-            if tab_names:
-                history_tabs = st.tabs(tab_names)
-                tab_idx = 0
-                if committed_variations:
-                    with history_tabs[tab_idx]:
-                        for var in committed_variations:
-                            rd = var.get('route_data', {})
-                            n_stops = len(rd.get('new_stops', []))
-                            n_links = len(rd.get('new_links', []))
-                            if var.get('service_num') == SV_BATCH_SERVICE_NUM:
-                                st.markdown(f"**Service Variation** (Effective: {var.get('effective_date')}) — {n_stops} new stops, {n_links} new links")
-                            else:
-                                st.markdown(f"**Service {var.get('service_num')} Dir {var.get('direction')}** (Effective: {var.get('effective_date')}) — {n_stops} new stops, {n_links} new links")
-                    tab_idx += 1
-                if postponed_variations:
-                    with history_tabs[tab_idx]:
-                        for var in postponed_variations:
-                            col1, col2 = st.columns([3, 1])
-                            with col1:
-                                if var.get('service_num') == SV_BATCH_SERVICE_NUM:
-                                    st.markdown(f"**Service Variation** - {var.get('effective_date')}")
-                                else:
-                                    st.markdown(f"**Service {var['service_num']} Dir {var['direction']}** - {var.get('effective_date')}")
-                            with col2:
-                                if st.button("📝 Reactivate", key=f"reactivate_sv_{var['id']}"):
-                                    success, err = update_service_variation_state(var['id'], 'STAGED', user_id, "Reactivated")
-                                    if success:
-                                        st.rerun()
-                                    else:
-                                        st.error(err)
-                    tab_idx += 1
-                if cancelled_variations:
-                    with history_tabs[tab_idx]:
-                        for var in cancelled_variations:
-                            if var.get('service_num') == SV_BATCH_SERVICE_NUM:
-                                st.markdown(f"**Service Variation** - {var.get('state_notes') or 'Cancelled'}")
-                            else:
-                                st.markdown(f"**Service {var['service_num']} Dir {var['direction']}** - {var.get('state_notes') or 'Cancelled'}")
-        
-        st.divider()
-        st.subheader("📋 Commit preview for this report")
-        _next = get_next_report_date(selected_report_date + timedelta(days=1))
-        _eligible_sv, _pending_sv = get_staged_service_variations_for_report(selected_report_date, _next)
-        _render_commit_service_variations(_eligible_sv, _pending_sv, selected_report_date, _next)
-
-    elif edit_mode == "Stop Location Update":
-        st.title("📍 Stop Location Update")
-        st.caption("Update stop coordinates without affecting link distances.")
-        
-        # Load updates
-        all_updates = load_staged_stop_location_updates(states=states_to_show)
-        staged_updates = [u for u in all_updates if u['state'] == 'STAGED']
-        committed_updates = [u for u in all_updates if u['state'] == 'COMMITTED']
-        postponed_updates = [u for u in all_updates if u['state'] == 'POSTPONED']
-        cancelled_updates = [u for u in all_updates if u['state'] == 'CANCELLED']
-        
-        # Tabs: Staged (data editor) and History
-        tab_staged, tab_history = st.tabs([
-            f"📝 Staged ({len(staged_updates)})",
-            "📜 History"
-        ])
-        
-        # -----------------------------------------------------------------
-        # STAGED TAB (data editor)
-        # -----------------------------------------------------------------
-        with tab_staged:
-            st.subheader(f"📝 Staged Location Updates ({len(staged_updates)})")
-            st.markdown("**Add/edit location updates.** Enter Stop Code and new coordinates.")
-            st.caption(
-                "💡 Go to **Commit Changes** mode to commit staged changes. Use Quick Actions below to Postpone or Cancel individual items."
-            )
-            
-            edited_df = st.data_editor(
-                staged_stop_location_updates_to_df(staged_updates),
-                num_rows="dynamic",
-                width='stretch',
-                key="stop_location_update_editor",
-                column_config=get_stop_location_update_editor_config()
-            )
-            
-            col1, col2, col3 = st.columns([1, 1, 2])
-            with col1:
-                if st.button("🗑️ Clear All", type="secondary", key="clear_loc"):
-                    for u in staged_updates:
-                        delete_staged_stop_location_update(u['id'])
-                    st.rerun()
-            with col2:
-                if st.button("↩️ Revert", key="revert_loc"):
-                    st.rerun()
-            with col3:
-                if st.button("💾 Save", type="primary", key="save_loc"):
-                    if edited_df.empty or (edited_df['Stop Code'].isna().all() if 'Stop Code' in edited_df.columns else True):
-                        for u in staged_updates:
-                            delete_staged_stop_location_update(u['id'])
-                        st.success("Cleared")
-                        st.rerun()
-                    else:
-                        records, errors = process_stop_location_update_df(edited_df, selected_report_date, user_id)
-                        if errors:
-                            for e in errors:
-                                st.error(e)
-                        else:
-                            for u in staged_updates:
-                                delete_staged_stop_location_update(u['id'])
-                            for rec in records:
-                                success, err = save_staged_stop_location_update(rec)
-                                if not success:
-                                    st.error(err)
-                                    break
-                            else:
-                                st.success(f"Saved {len(records)}")
-                                st.rerun()
-            
-            # Quick Actions: Postpone / Cancel per staged item
-            if staged_updates:
-                st.divider()
-                st.subheader("⚡ Quick Actions")
-                for u in staged_updates:
-                    is_complete, _ = check_stop_location_update_complete(u)
-                    status = "✅" if is_complete else "⚠️"
-                    col1, col2, col3 = st.columns([3, 1, 1])
-                    with col1:
-                        st.text(f"{status} Stop {u['stop_code']} - {u['current_stop_name']}")
-                    with col2:
-                        if st.button("⏸️ Postpone", key=f"postpone_loc_{u['id']}", help="Postpone indefinitely"):
-                            success, err = update_stop_location_state(u['id'], 'POSTPONED', user_id, "Postponed indefinitely")
-                            if success:
-                                st.rerun()
-                            else:
-                                st.error(err)
-                    with col3:
-                        if st.button("❌ Cancel", key=f"cancel_loc_{u['id']}", help="Cancel this change"):
-                            success, err = update_stop_location_state(u['id'], 'CANCELLED', user_id, "Cancelled")
-                            if success:
-                                st.rerun()
-                            else:
-                                st.error(err)
-        
-        # -----------------------------------------------------------------
-        # HISTORY TAB
-        # -----------------------------------------------------------------
-        with tab_history:
-            st.subheader("Location Update History")
-            
-            if not (committed_updates or postponed_updates or cancelled_updates):
-                st.info("No history found. Enable filters in sidebar to view.")
-            else:
-                tab_names = []
-                if committed_updates:
-                    tab_names.append(f"✅ Committed ({len(committed_updates)})")
-                if postponed_updates:
-                    tab_names.append(f"⏸️ Postponed ({len(postponed_updates)})")
-                if cancelled_updates:
-                    tab_names.append(f"❌ Cancelled ({len(cancelled_updates)})")
-                
-                if tab_names:
-                    history_tabs = st.tabs(tab_names)
-                    tab_idx = 0
-                    
-                    if committed_updates:
-                        with history_tabs[tab_idx]:
-                            for u in committed_updates:
-                                st.markdown(f"**Stop {u['stop_code']}** - {u['current_stop_name']} | Committed: {u['committed_report_date']}")
-                        tab_idx += 1
-                    
-                    if postponed_updates:
-                        with history_tabs[tab_idx]:
-                            for u in postponed_updates:
-                                col1, col2 = st.columns([3, 1])
-                                with col1:
-                                    st.markdown(f"**Stop {u['stop_code']}** - {u['current_stop_name']}")
-                                with col2:
-                                    if st.button("📝 Reactivate", key=f"reactivate_loc_{u['id']}"):
-                                        success, err = update_stop_location_state(u['id'], 'STAGED', user_id, "Reactivated")
-                                        if success:
-                                            st.rerun()
-                        tab_idx += 1
-                    
-                    if cancelled_updates:
-                        with history_tabs[tab_idx]:
-                            for u in cancelled_updates:
-                                st.markdown(f"**Stop {u['stop_code']}** - {u['current_stop_name']} | {u['state_notes'] or 'Cancelled'}")
-        
-        # Map View (relocations + stop location updates)
-        staged_relocs_loc = [r for r in load_staged_relocations(selected_report_date, states=states_to_show) if r.get('state') == 'STAGED']
-        loc_map_items = build_editor_combined_map_items(staged_relocs_loc, staged_updates)
-        if loc_map_items:
-            st.divider()
-            st.subheader("🗺️ Map View")
-            loc_missing = sum(1 for item in loc_map_items if not item['has_coords'])
-            loc_complete = len(loc_map_items) - loc_missing
-            col1, col2, col3 = st.columns([1, 1, 2])
-            col1.metric("Missing Coords", loc_missing)
-            col2.metric("Complete", loc_complete)
-            with col3:
-                loc_html = generate_map_html(loc_map_items, title="Relocations & Stop Location Updates - Coordinate Picker")
-                st.download_button(
-                    label="📥 Download Map (HTML)",
-                    data=loc_html,
-                    file_name="relocation_and_location_updates_map.html",
-                    mime="text/html",
-                    key="stop_loc_update_map_dl"
-                )
-            st.caption("💡 Download the map, open in your browser, click to pick coordinates, then paste back here.")
-        
-        # Commit preview for this report (same content as Commit Changes → Location Updates tab)
-        st.divider()
-        st.subheader("📋 Commit preview for this report")
-        _next = get_next_report_date(selected_report_date + timedelta(days=1))
-        _eligible_loc, _pending_loc = get_staged_stop_location_updates_for_report(selected_report_date, _next)
-        _render_commit_location_updates(_eligible_loc, _pending_loc, selected_report_date, _next)
-    
-    elif edit_mode == "Tools":
-        st.title("🛠️ Network Tools")
-        
-        tab_converter, tab_distance, tab_link_distance, tab_lookup, tab_coord_map = st.tabs([
-            "🧮 Coordinate Converter",
-            "📏 Distance Calculator",
-            "🔗 Link Distance Calculator",
-            "🔍 Quick Lookup",
-            "🗺️ Coordinate Map"
-        ])
-        
-        # -----------------------------------------------------------------
-        # COORDINATE CONVERTER TAB
-        # -----------------------------------------------------------------
-        with tab_converter:
-            st.subheader("SVY21 ↔ WGS84 Coordinate Converter")
-            
-            st.markdown("""
-            Convert between Singapore's SVY21 projection and WGS84 (GPS) coordinates.
-            
-            | System | Format | Example |
-            |--------|--------|---------|
-            | **SVY21** | Easting (X), Northing (Y) | 28001.642, 38744.572 |
-            | **WGS84** | Latitude, Longitude | 1.366666, 103.833333 |
-            """)
-            
-            st.divider()
-            
-            conv_method = st.radio(
-                "Conversion Method",
-                ["Manual Entry", "Parse String", "Bulk Convert"],
-                horizontal=True,
-                key="editor_tools_conv_method"
-            )
-            
-            if conv_method == "Manual Entry":
-                st.markdown("#### Enter SVY21 Coordinates")
-                
-                col1, col2 = st.columns(2)
-                with col1:
-                    manual_easting = st.number_input(
-                        "Easting (X)",
-                        value=28001.642,
-                        format="%.3f",
-                        help="X coordinate in meters",
-                        key="editor_tools_manual_easting"
+                # Warning configuration (session-scoped)
+                warning_key = "relocation_end_warning_days"
+                default_warning_days = RELOCATION_END_WARNING_DEFAULT_DAYS
+                current_warning_days = st.session_state.get(warning_key, default_warning_days)
+                with st.expander("Warning settings", expanded=False):
+                    days_value = st.number_input(
+                        "Warn when end date is within N days",
+                        min_value=1,
+                        max_value=90,
+                        value=int(current_warning_days),
+                        step=1,
+                        help="Controls when warnings appear for Interim/Temporary relocations with approaching end dates.",
                     )
-                with col2:
-                    manual_northing = st.number_input(
-                        "Northing (Y)",
-                        value=38744.572,
-                        format="%.3f",
-                        help="Y coordinate in meters",
-                        key="editor_tools_manual_northing"
-                    )
+                    st.session_state[warning_key] = int(days_value)
+                warning_days = int(st.session_state[warning_key])
                 
-                if st.button("🔄 Convert to WGS84", type="primary", key="editor_tools_manual_convert"):
-                    if manual_easting > 0 and manual_northing > 0:
-                        try:
-                            lat, lon = svy21_to_wgs84(manual_northing, manual_easting)
-                            
-                            if is_valid_wgs84_singapore(lat, lon):
-                                st.success("✅ Conversion Successful")
-                                
-                                col1, col2 = st.columns(2)
-                                with col1:
-                                    st.metric("Latitude", f"{lat:.6f}")
-                                with col2:
-                                    st.metric("Longitude", f"{lon:.6f}")
-                                
+                # Load all selected states
+                all_relocations = load_staged_relocations(selected_report_date, states=states_to_show)
+        
+                # High-level warnings for end dates
+                missing_end_date = [
+                    r for r in all_relocations
+                    if (r.get('status') in ('Interim', 'Temporary'))
+                    and (r.get('state') not in ('POSTPONED', 'CANCELLED'))
+                    and not r.get('end_date')
+                ]
+                if missing_end_date:
+                    stops_str = ", ".join(str(r['stop_code']) for r in missing_end_date)
+                    st.warning(f"{len(missing_end_date)} Interim/Temporary relocation(s) have no End Date set: {stops_str}")
+        
+                ending_soon, overdue = get_relocations_ending_soon(all_relocations, warning_days)
+                if ending_soon:
+                    stops_str = ", ".join(f"{r['stop_code']} ({r['end_date']})" for r in ending_soon)
+                    st.info(f"{len(ending_soon)} Interim/Temporary relocation(s) have end dates within {warning_days} day(s): {stops_str}")
+                if overdue:
+                    stops_str = ", ".join(f"{r['stop_code']} ({r['end_date']})" for r in overdue)
+                    st.warning(f"{len(overdue)} Interim/Temporary relocation(s) have end dates in the past: {stops_str}")
+                
+                # Separate by state and sort each group by effective date then stop code
+                staged = sorted(
+                    [r for r in all_relocations if r['state'] == 'STAGED'],
+                    key=_relocation_sort_key
+                )
+                committed = sorted(
+                    [r for r in all_relocations if r['state'] == 'COMMITTED'],
+                    key=_relocation_sort_key
+                )
+                postponed = sorted(
+                    [r for r in all_relocations if r['state'] == 'POSTPONED'],
+                    key=_relocation_sort_key
+                )
+                cancelled = sorted(
+                    [r for r in all_relocations if r['state'] == 'CANCELLED'],
+                    key=_relocation_sort_key
+                )
+                
+                # Show non-staged records (read-only)
+                if committed or postponed or cancelled:
+                    st.subheader("📜 Change History")
+                    
+                    tabs = []
+                    tab_names = []
+                    
+                    if committed:
+                        tab_names.append(f"✅ Committed ({len(committed)})")
+                    if postponed:
+                        tab_names.append(f"⏸️ Postponed ({len(postponed)})")
+                    if cancelled:
+                        tab_names.append(f"❌ Cancelled ({len(cancelled)})")
+                    
+                    if tab_names:
+                        tabs = st.tabs(tab_names)
+                        tab_idx = 0
+                        
+                        if committed:
+                            with tabs[tab_idx]:
+                                display_relocation_history(committed, 'COMMITTED')
+                            tab_idx += 1
+                        
+                        if postponed:
+                            with tabs[tab_idx]:
+                                display_relocation_history(postponed, 'POSTPONED')
+                                # Allow reactivating postponed items
                                 st.divider()
-                                st.markdown("**Copy-ready formats:**")
-                                
-                                st.code(f"{lat:.6f}, {lon:.6f}", language=None)
-                                st.code(f"Lat: {lat:.6f}\nLon: {lon:.6f}", language=None)
-                            else:
-                                st.error("⚠️ Result is outside Singapore bounds. Check your input.")
-                        except Exception as e:
-                            st.error(f"Conversion error: {e}")
-                    else:
-                        st.warning("Please enter valid positive coordinates.")
-            
-            elif conv_method == "Parse String":
-                st.markdown("#### Parse Coordinate String")
+                                st.caption("**Reactivate postponed items:**")
+                                for rel in postponed:
+                                    col1, col2 = st.columns([3, 1])
+                                    with col1:
+                                        st.text(f"Stop {rel['stop_code']} - {rel['stop_name']}")
+                                    with col2:
+                                        if st.button("📝 Reactivate", key=f"reactivate_rel_{rel['id']}"):
+                                            success, err = update_relocation_state(rel['id'], 'STAGED', user_id, "Reactivated from postponed")
+                                            if success:
+                                                st.success("Reactivated!")
+                                                st.rerun()
+                                            else:
+                                                st.error(err)
+                            tab_idx += 1
+                        
+                        if cancelled:
+                            with tabs[tab_idx]:
+                                display_relocation_history(cancelled, 'CANCELLED')
+                    
+                    st.divider()
                 
-                st.markdown("""
-                Paste any coordinate format and the system will auto-detect and convert:
-                - `28001.642, 38744.572` (SVY21)
-                - `1.366666, 103.833333` (WGS84)
-                - `N 38744.572 E 28001.642` (Labeled SVY21)
-                - `Lat: 1.366666 Long: 103.833333` (Labeled WGS84)
-                """)
-                
-                parse_input = st.text_area(
-                    "Paste coordinates here",
-                    height=100,
-                    placeholder="e.g., N 38744.572 E 28001.642",
-                    key="editor_tools_parse_input"
+                # Staged items (editable)
+                st.subheader(f"📝 Staged Relocations ({len(staged)})")
+                st.markdown("**Add/edit relocations.** Link changes calculated automatically.")
+                st.caption(
+                    "⚠️ Relocations showing a warning icon may have missing optional data "
+                    "(coordinates or end date) or large link distance adjustments. "
+                    "Review these warnings before committing. "
+                    "💡 Go to **Commit Changes** mode to commit staged changes."
                 )
                 
-                if st.button("🔍 Parse & Convert", type="primary", key="editor_tools_parse_convert"):
-                    if parse_input:
-                        # Clean input
-                        parse_input = clean_input_string(parse_input)
-                        
-                        lat, lon = parse_coordinate_string(parse_input)
-                        
-                        if lat is not None and lon is not None:
-                            if is_valid_wgs84_singapore(lat, lon):
-                                st.success("✅ Parsed Successfully")
-                                
-                                col1, col2 = st.columns(2)
-                                with col1:
-                                    st.metric("Latitude", f"{lat:.6f}")
-                                with col2:
-                                    st.metric("Longitude", f"{lon:.6f}")
-                                
-                                st.code(f"{lat:.6f}, {lon:.6f}", language=None)
-                            else:
-                                st.error("⚠️ Parsed coordinates are outside Singapore bounds.")
-                        else:
-                            st.error("❌ Could not parse the input. Please check the format.")
-                    else:
-                        st.warning("Please enter coordinates to parse.")
-            
-            elif conv_method == "Bulk Convert":
-                st.markdown("#### Bulk Convert SVY21 to WGS84")
-                
-                st.markdown("Paste multiple coordinates (one per row) or use the data editor.")
-                
-                bulk_df = st.data_editor(
-                    pd.DataFrame({
-                        'Easting (X)': pd.Series(dtype='float64'),
-                        'Northing (Y)': pd.Series(dtype='float64'),
-                        'Latitude': pd.Series(dtype='float64'),
-                        'Longitude': pd.Series(dtype='float64')
-                    }),
+                edited_df = st.data_editor(
+                    staged_relocations_to_df(staged),
                     num_rows="dynamic",
                     width='stretch',
-                    key="editor_tools_bulk_editor",
-                    column_config={
-                        "Easting (X)": st.column_config.NumberColumn(format="%.3f"),
-                        "Northing (Y)": st.column_config.NumberColumn(format="%.3f"),
-                        "Latitude": st.column_config.NumberColumn(format="%.6f", disabled=True),
-                        "Longitude": st.column_config.NumberColumn(format="%.6f", disabled=True)
-                    }
+                    key="rel_editor",
+                    column_config=get_relocation_editor_config()
                 )
                 
-                if st.button("🔄 Convert All", type="primary", key="editor_tools_bulk_convert"):
-                    if not bulk_df.empty:
-                        results = []
-                        errors = 0
+                col1, col2, col3, col4 = st.columns([1, 1, 1, 1])
+                
+                with col1:
+                    if st.button("🗑️ Clear All", type="secondary"):
+                        session.sql(f"DELETE FROM {SCHEMA_PATH}.STAGED_RELOCATIONS WHERE STATE = 'STAGED'").collect()
+                        st.rerun()
+                
+                with col2:
+                    if st.button("↩️ Revert"):
+                        st.rerun()
+                
+                with col3:
+                    if st.button("💾 Save", type="primary"):
+                        if edited_df.empty or edited_df['Stop Code'].isna().all():
+                            session.sql(f"DELETE FROM {SCHEMA_PATH}.STAGED_RELOCATIONS WHERE STATE = 'STAGED'").collect()
+                            st.success("Cleared")
+                            st.rerun()
+                        else:
+                            records, errors = process_relocation_df(edited_df, selected_report_date, user_id)
+                            if errors:
+                                for e in errors:
+                                    st.error(e)
+                            else:
+                                success, err = save_staged_relocations(records)
+                                if success:
+                                    st.success(f"Saved {len(records)}")
+                                    st.rerun()
+                                else:
+                                    st.error(err)
+                
+                # Postpone/Cancel actions for staged items
+                if staged:
+                    st.divider()
+                    st.subheader("⚡ Quick Actions")
+                    
+                    for rel in staged:
+                        col1, col2, col3, col4 = st.columns([4, 1, 1, 1])
                         
-                        for idx, row in bulk_df.iterrows():
-                            easting = row['Easting (X)']
-                            northing = row['Northing (Y)']
+                        with col1:
+                            is_complete, missing, warnings = check_relocation_complete(rel)
                             
-                            if pd.notna(easting) and pd.notna(northing) and easting > 0 and northing > 0:
-                                try:
-                                    lat, lon = svy21_to_wgs84(northing, easting)
-                                    if is_valid_wgs84_singapore(lat, lon):
-                                        results.append({
-                                            'Easting (X)': easting,
-                                            'Northing (Y)': northing,
-                                            'Latitude': lat,
-                                            'Longitude': lon
-                                        })
+                            if is_complete:
+                                status_icon = '⚠️' if warnings else '✅'
+                            else:
+                                status_icon = '❌'
+                            
+                            label = f"{status_icon} Stop {rel['stop_code']} - {rel['stop_name']}"
+                            if warnings:
+                                detail = "; ".join(warnings)
+                                st.text(f"{label}  |  Warnings: {detail}")
+                            else:
+                                st.text(label)
+                        
+                        with col2:
+                            if st.button("⏸️ Postpone", key=f"postpone_rel_{rel['id']}", help="Postpone indefinitely"):
+                                success, err = update_relocation_state(rel['id'], 'POSTPONED', user_id, "Postponed indefinitely")
+                                if success:
+                                    st.rerun()
+                                else:
+                                    st.error(err)
+                        
+                        with col3:
+                            if st.button("❌ Cancel", key=f"cancel_rel_{rel['id']}", help="Cancel this change"):
+                                success, err = update_relocation_state(rel['id'], 'CANCELLED', user_id, "Cancelled")
+                                if success:
+                                    st.rerun()
+                                else:
+                                    st.error(err)
+                if staged:
+                    st.divider()
+                    st.subheader("🗺️ Map View")
+                    
+                    # Build map items
+                    map_items = build_map_items_from_relocations(staged)
+                    
+                    if map_items:
+                        # Count missing
+                        missing_count = sum(1 for item in map_items if not item['has_coords'])
+                        complete_count = len(map_items) - missing_count
+                        
+                        col1, col2, col3 = st.columns([1, 1, 2])
+                        col1.metric("Missing Coords", missing_count)
+                        col2.metric("Complete", complete_count)
+                        
+                        with col3:
+                            # Generate HTML
+                            html_content = generate_map_html(
+                                map_items, 
+                                title="Bus Stop Relocations - Coordinate Picker"
+                            )
+                            
+                            st.download_button(
+                                label="📥 Download Map (HTML)",
+                                data=html_content,
+                                file_name="relocation_map.html",
+                                mime="text/html",
+                                help="Download and open in browser to pick coordinates"
+                            )
+                        
+                        st.caption("💡 Download the map, open in your browser, click to pick coordinates, then paste back here.")
+                
+                # Commit preview for this report (same content as Commit Changes → Relocations tab)
+                st.divider()
+                st.subheader("📋 Commit preview for this report")
+                _prev = get_previous_report_date_from_db(selected_report_date)
+                if _prev is not None:
+                    if isinstance(_prev, str):
+                        _prev = pd.to_datetime(_prev).date()
+                    elif not isinstance(_prev, date):
+                        _prev = pd.to_datetime(_prev).date()
+                else:
+                    _prev = date(1900, 1, 1)
+                _eligible_rel, _pending_rel = get_staged_relocations_for_report(selected_report_date, _prev)
+                _warning_days = int(st.session_state.get("relocation_end_warning_days", RELOCATION_END_WARNING_DEFAULT_DAYS))
+                _render_commit_relocations(_eligible_rel, _pending_rel, _prev, selected_report_date, _warning_days)
+            
+            elif edit_mode == "Link Remeasurement":
+                st.title("🔗 Link Remeasurement")
+                
+                # Load all selected states
+                all_remeasurements = load_staged_remeasurements(states=states_to_show)
+                
+                # Separate by state and sort each group by effective date then link
+                staged = sorted(
+                    [r for r in all_remeasurements if r['state'] == 'STAGED'],
+                    key=_remeasurement_sort_key
+                )
+                committed = sorted(
+                    [r for r in all_remeasurements if r['state'] == 'COMMITTED'],
+                    key=_remeasurement_sort_key
+                )
+                postponed = sorted(
+                    [r for r in all_remeasurements if r['state'] == 'POSTPONED'],
+                    key=_remeasurement_sort_key
+                )
+                cancelled = sorted(
+                    [r for r in all_remeasurements if r['state'] == 'CANCELLED'],
+                    key=_remeasurement_sort_key
+                )
+                
+                # Show non-staged records (read-only)
+                if committed or postponed or cancelled:
+                    st.subheader("📜 Change History")
+                    
+                    tabs = []
+                    tab_names = []
+                    
+                    if committed:
+                        tab_names.append(f"✅ Committed ({len(committed)})")
+                    if postponed:
+                        tab_names.append(f"⏸️ Postponed ({len(postponed)})")
+                    if cancelled:
+                        tab_names.append(f"❌ Cancelled ({len(cancelled)})")
+                    
+                    if tab_names:
+                        tabs = st.tabs(tab_names)
+                        tab_idx = 0
+                        
+                        if committed:
+                            with tabs[tab_idx]:
+                                display_remeasurement_history(committed, 'COMMITTED')
+                            tab_idx += 1
+                        
+                        if postponed:
+                            with tabs[tab_idx]:
+                                display_remeasurement_history(postponed, 'POSTPONED')
+                                # Allow reactivating postponed items
+                                st.divider()
+                                st.caption("**Reactivate postponed items:**")
+                                for r in postponed:
+                                    col1, col2 = st.columns([3, 1])
+                                    with col1:
+                                        st.text(f"Link {r['start_code']} → {r['end_code']}")
+                                    with col2:
+                                        if st.button("📝 Reactivate", key=f"reactivate_rem_{r['id']}"):
+                                            success, err = update_remeasurement_state(r['id'], 'STAGED', user_id, "Reactivated from postponed")
+                                            if success:
+                                                st.success("Reactivated!")
+                                                st.rerun()
+                                            else:
+                                                st.error(err)
+                            tab_idx += 1
+                        
+                        if cancelled:
+                            with tabs[tab_idx]:
+                                display_remeasurement_history(cancelled, 'CANCELLED')
+                    
+                    st.divider()
+                
+                # Staged items (editable)
+                st.subheader(f"📝 Staged Remeasurements ({len(staged)})")
+                st.markdown("**Add/edit remeasurements.**")
+                st.caption(
+                    "⚠️ Remeasurements with unusually large changes (more than 20% or more than 200 m) "
+                    "will carry warnings into the Commit screen. Use the history and link details to "
+                    "confirm the measurements before committing. "
+                    "💡 Go to **Commit Changes** mode to commit staged changes."
+                )
+                
+                edited_df = st.data_editor(
+                    staged_remeasurements_to_df(staged),
+                    num_rows="dynamic",
+                    width='stretch',
+                    key="remeasure_editor",
+                    column_config=get_remeasurement_editor_config()
+                )
+                
+                col1, col2, col3 = st.columns([1, 1, 2])
+                
+                with col1:
+                    if st.button("🗑️ Clear All", type="secondary", key="clear_r"):
+                        session.sql(f"DELETE FROM {SCHEMA_PATH}.STAGED_REMEASUREMENTS WHERE STATE = 'STAGED'").collect()
+                        st.rerun()
+                
+                with col2:
+                    if st.button("↩️ Revert", key="revert_r"):
+                        st.rerun()
+                
+                with col3:
+                    if st.button("💾 Save", type="primary", key="save_r"):
+                        if edited_df.empty or edited_df['Link'].isna().all():
+                            session.sql(f"DELETE FROM {SCHEMA_PATH}.STAGED_REMEASUREMENTS WHERE STATE = 'STAGED'").collect()
+                            st.success("Cleared")
+                            st.rerun()
+                        else:
+                            records, errors = process_remeasurement_df(edited_df, selected_report_date, user_id)
+                            if errors:
+                                for e in errors:
+                                    st.error(e)
+                            else:
+                                success, err = save_staged_remeasurements(records)
+                                if success:
+                                    st.success(f"Saved {len(records)}")
+                                    st.rerun()
+                                else:
+                                    st.error(err)
+                
+                # Postpone/Cancel actions for staged items
+                if staged:
+                    st.divider()
+                    st.subheader("⚡ Quick Actions")
+                    
+                    for r in staged:
+                        col1, col2, col3 = st.columns([3, 1, 1])
+                        
+                        with col1:
+                            # Show basic warning flag inline if present
+                            status = "⚠️" if r.get("warnings") else "✅"
+                            warn_text = ""
+                            if r.get("warnings"):
+                                warn_text = " | " + "; ".join(r["warnings"])
+                            st.text(f"{status} Link {r['start_code']} → {r['end_code']}{warn_text}")
+                        
+                        with col2:
+                            if st.button("⏸️ Postpone", key=f"postpone_rem_{r['id']}", help="Postpone indefinitely"):
+                                success, err = update_remeasurement_state(r['id'], 'POSTPONED', user_id, "Postponed indefinitely")
+                                if success:
+                                    st.rerun()
+                                else:
+                                    st.error(err)
+                        
+                        with col3:
+                            if st.button("❌ Cancel", key=f"cancel_rem_{r['id']}", help="Cancel this change"):
+                                success, err = update_remeasurement_state(r['id'], 'CANCELLED', user_id, "Cancelled")
+                                if success:
+                                    st.rerun()
+                                else:
+                                    st.error(err)
+                
+                # Commit preview for this report (same content as Commit Changes → Remeasurements tab)
+                st.divider()
+                st.subheader("📋 Commit preview for this report")
+                _prev = get_previous_report_date_from_db(selected_report_date)
+                if _prev is not None:
+                    if isinstance(_prev, str):
+                        _prev = pd.to_datetime(_prev).date()
+                    elif not isinstance(_prev, date):
+                        _prev = pd.to_datetime(_prev).date()
+                else:
+                    _prev = date(1900, 1, 1)
+                _eligible_rem, _pending_rem = get_staged_remeasurements_for_report(selected_report_date, _prev)
+                _render_commit_remeasurements(_eligible_rem, _pending_rem, _prev, selected_report_date)
+            
+            elif edit_mode == "Service Variation":
+                st.title("🚌 Service Variation")
+                st.caption("Add new bus stops and new links.")
+                
+                batch = get_sv_batch_draft()
+                route_data = (batch.get('route_data') or {}).copy() if batch else {}
+                new_stops = route_data.get('new_stops', [])
+                new_links = route_data.get('new_links', [])
+                
+                st.subheader("🆕 New Bus Stops")
+                st.caption("Add rows for new stops. Stop Code, Name, Road, coordinates, and Effective Date (required).")
+                edited_stops_df = st.data_editor(
+                    service_variation_new_stops_to_df(new_stops),
+                    num_rows="dynamic",
+                    width='stretch',
+                    key="sv_new_stops_editor",
+                    column_config=get_sv_new_stops_editor_config()
+                )
+                
+                st.subheader("🔗 New Links")
+                st.caption("Link (e.g. 64601-64611), Distance (km), Description, and Effective Date. Same format as Link Remeasurement.")
+                edited_links_df = st.data_editor(
+                    service_variation_new_links_to_df(new_links),
+                    num_rows="dynamic",
+                    width='stretch',
+                    key="sv_new_links_editor",
+                    column_config=get_sv_new_links_editor_config()
+                )
+                
+                col1, col2, col3, col4 = st.columns([1, 1, 1, 2])
+                with col1:
+                    if st.button("🗑️ Clear New Stops", type="secondary", key="sv_clear_stops"):
+                        new_route = {'new_stops': [], 'new_links': new_links}
+                        all_dates = []
+                        for L in new_links:
+                            if L.get('effective_date'):
+                                d = L['effective_date']
+                                all_dates.append(d if hasattr(d, 'year') else pd.to_datetime(d).date())
+                        eff = min(all_dates) if all_dates else None
+                        report_date_calc = calculate_report_date(eff) if eff else None
+                        if batch:
+                            success, err = update_staged_service_variation({
+                                'id': batch['id'], 'effective_date': eff, 'report_date': report_date_calc, 'route_data': new_route
+                            })
+                        else:
+                            success, err = save_staged_service_variation({
+                                'id': str(uuid.uuid4()), 'service_num': SV_BATCH_SERVICE_NUM, 'direction': 0,
+                                'effective_date': eff, 'report_date': report_date_calc, 'route_data': new_route,
+                                'staged_by': user_id, 'staged_at': pd.Timestamp.now().isoformat()
+                            })
+                        if success:
+                            st.success("New stops cleared")
+                            st.rerun()
+                        else:
+                            st.error(err or "Failed to clear")
+                with col2:
+                    if st.button("🗑️ Clear New Links", type="secondary", key="sv_clear_links"):
+                        new_route = {'new_stops': new_stops, 'new_links': []}
+                        all_dates = []
+                        for s in new_stops:
+                            if s.get('effective_date'):
+                                d = s['effective_date']
+                                all_dates.append(d if hasattr(d, 'year') else pd.to_datetime(d).date())
+                        eff = min(all_dates) if all_dates else None
+                        report_date_calc = calculate_report_date(eff) if eff else None
+                        if batch:
+                            success, err = update_staged_service_variation({
+                                'id': batch['id'], 'effective_date': eff, 'report_date': report_date_calc, 'route_data': new_route
+                            })
+                        else:
+                            success, err = save_staged_service_variation({
+                                'id': str(uuid.uuid4()), 'service_num': SV_BATCH_SERVICE_NUM, 'direction': 0,
+                                'effective_date': eff, 'report_date': report_date_calc, 'route_data': new_route,
+                                'staged_by': user_id, 'staged_at': pd.Timestamp.now().isoformat()
+                            })
+                        if success:
+                            st.success("New links cleared")
+                            st.rerun()
+                        else:
+                            st.error(err or "Failed to clear")
+                with col3:
+                    if st.button("↩️ Revert", key="sv_batch_revert"):
+                        st.rerun()
+                with col4:
+                    if st.button("💾 Save", type="primary", key="sv_batch_save"):
+                        new_stops_list, stop_errors = process_sv_new_stops_df(edited_stops_df)
+                        new_links_list, link_errors = process_sv_new_links_df(edited_links_df, selected_report_date)
+                        if stop_errors or link_errors:
+                            for e in stop_errors + link_errors:
+                                st.error(e)
+                        else:
+                            route_data = {'new_stops': new_stops_list, 'new_links': new_links_list}
+                            # Derive batch effective_date from min of all stop/link dates (for eligibility and display)
+                            all_dates = []
+                            for s in new_stops_list:
+                                if s.get('effective_date'):
+                                    d = s['effective_date']
+                                    all_dates.append(d if hasattr(d, 'year') else pd.to_datetime(d).date())
+                            for L in new_links_list:
+                                if L.get('effective_date'):
+                                    d = L['effective_date']
+                                    all_dates.append(d if hasattr(d, 'year') else pd.to_datetime(d).date())
+                            effective_date = min(all_dates) if all_dates else None
+                            report_date_calc = calculate_report_date(effective_date) if effective_date else None
+                            if batch:
+                                updated = {
+                                    'id': batch['id'],
+                                    'effective_date': effective_date,
+                                    'report_date': report_date_calc,
+                                    'route_data': route_data
+                                }
+                                success, err = update_staged_service_variation(updated)
+                            else:
+                                new_var = {
+                                    'id': str(uuid.uuid4()),
+                                    'service_num': SV_BATCH_SERVICE_NUM,
+                                    'direction': 0,
+                                    'effective_date': effective_date,
+                                    'report_date': report_date_calc,
+                                    'route_data': route_data,
+                                    'staged_by': user_id,
+                                    'staged_at': pd.Timestamp.now().isoformat()
+                                }
+                                success, err = save_staged_service_variation(new_var)
+                            if success:
+                                st.success("Saved")
+                                st.rerun()
+                            else:
+                                st.error(err or "Save failed")
+                
+                # History: Committed, Postponed, Cancelled
+                all_variations = load_staged_service_variations(states=states_to_show)
+                committed_variations = [v for v in all_variations if v['state'] == 'COMMITTED']
+                postponed_variations = [v for v in all_variations if v['state'] == 'POSTPONED']
+                cancelled_variations = [v for v in all_variations if v['state'] == 'CANCELLED']
+                if committed_variations or postponed_variations or cancelled_variations:
+                    st.divider()
+                    st.subheader("📜 History")
+                    tab_names = []
+                    if committed_variations:
+                        tab_names.append(f"✅ Committed ({len(committed_variations)})")
+                    if postponed_variations:
+                        tab_names.append(f"⏸️ Postponed ({len(postponed_variations)})")
+                    if cancelled_variations:
+                        tab_names.append(f"❌ Cancelled ({len(cancelled_variations)})")
+                    if tab_names:
+                        history_tabs = st.tabs(tab_names)
+                        tab_idx = 0
+                        if committed_variations:
+                            with history_tabs[tab_idx]:
+                                for var in committed_variations:
+                                    rd = var.get('route_data', {})
+                                    n_stops = len(rd.get('new_stops', []))
+                                    n_links = len(rd.get('new_links', []))
+                                    if var.get('service_num') == SV_BATCH_SERVICE_NUM:
+                                        st.markdown(f"**Service Variation** (Effective: {var.get('effective_date')}) — {n_stops} new stops, {n_links} new links")
                                     else:
-                                        errors += 1
-                                except:
-                                    errors += 1
+                                        st.markdown(f"**Service {var.get('service_num')} Dir {var.get('direction')}** (Effective: {var.get('effective_date')}) — {n_stops} new stops, {n_links} new links")
+                            tab_idx += 1
+                        if postponed_variations:
+                            with history_tabs[tab_idx]:
+                                for var in postponed_variations:
+                                    col1, col2 = st.columns([3, 1])
+                                    with col1:
+                                        if var.get('service_num') == SV_BATCH_SERVICE_NUM:
+                                            st.markdown(f"**Service Variation** - {var.get('effective_date')}")
+                                        else:
+                                            st.markdown(f"**Service {var['service_num']} Dir {var['direction']}** - {var.get('effective_date')}")
+                                    with col2:
+                                        if st.button("📝 Reactivate", key=f"reactivate_sv_{var['id']}"):
+                                            success, err = update_service_variation_state(var['id'], 'STAGED', user_id, "Reactivated")
+                                            if success:
+                                                st.rerun()
+                                            else:
+                                                st.error(err)
+                            tab_idx += 1
+                        if cancelled_variations:
+                            with history_tabs[tab_idx]:
+                                for var in cancelled_variations:
+                                    if var.get('service_num') == SV_BATCH_SERVICE_NUM:
+                                        st.markdown(f"**Service Variation** - {var.get('state_notes') or 'Cancelled'}")
+                                    else:
+                                        st.markdown(f"**Service {var['service_num']} Dir {var['direction']}** - {var.get('state_notes') or 'Cancelled'}")
+                
+                st.divider()
+                st.subheader("📋 Commit preview for this report")
+                _next = get_next_report_date(selected_report_date + timedelta(days=1))
+                _eligible_sv, _pending_sv = get_staged_service_variations_for_report(selected_report_date, _next)
+                _render_commit_service_variations(_eligible_sv, _pending_sv, selected_report_date, _next)
+        
+            elif edit_mode == "Stop Location Update":
+                st.title("📍 Stop Location Update")
+                st.caption("Update stop coordinates without affecting link distances.")
+                
+                # Load updates
+                all_updates = load_staged_stop_location_updates(states=states_to_show)
+                staged_updates = [u for u in all_updates if u['state'] == 'STAGED']
+                committed_updates = [u for u in all_updates if u['state'] == 'COMMITTED']
+                postponed_updates = [u for u in all_updates if u['state'] == 'POSTPONED']
+                cancelled_updates = [u for u in all_updates if u['state'] == 'CANCELLED']
+                
+                # Tabs: Staged (data editor) and History
+                tab_staged, tab_history = st.tabs([
+                    f"📝 Staged ({len(staged_updates)})",
+                    "📜 History"
+                ])
+                
+                # -----------------------------------------------------------------
+                # STAGED TAB (data editor)
+                # -----------------------------------------------------------------
+                with tab_staged:
+                    st.subheader(f"📝 Staged Location Updates ({len(staged_updates)})")
+                    st.markdown("**Add/edit location updates.** Enter Stop Code and new coordinates.")
+                    st.caption(
+                        "💡 Go to **Commit Changes** mode to commit staged changes. Use Quick Actions below to Postpone or Cancel individual items."
+                    )
+                    
+                    edited_df = st.data_editor(
+                        staged_stop_location_updates_to_df(staged_updates),
+                        num_rows="dynamic",
+                        width='stretch',
+                        key="stop_location_update_editor",
+                        column_config=get_stop_location_update_editor_config()
+                    )
+                    
+                    col1, col2, col3 = st.columns([1, 1, 2])
+                    with col1:
+                        if st.button("🗑️ Clear All", type="secondary", key="clear_loc"):
+                            for u in staged_updates:
+                                delete_staged_stop_location_update(u['id'])
+                            st.rerun()
+                    with col2:
+                        if st.button("↩️ Revert", key="revert_loc"):
+                            st.rerun()
+                    with col3:
+                        if st.button("💾 Save", type="primary", key="save_loc"):
+                            if edited_df.empty or (edited_df['Stop Code'].isna().all() if 'Stop Code' in edited_df.columns else True):
+                                for u in staged_updates:
+                                    delete_staged_stop_location_update(u['id'])
+                                st.success("Cleared")
+                                st.rerun()
+                            else:
+                                records, errors = process_stop_location_update_df(edited_df, selected_report_date, user_id)
+                                if errors:
+                                    for e in errors:
+                                        st.error(e)
+                                else:
+                                    for u in staged_updates:
+                                        delete_staged_stop_location_update(u['id'])
+                                    for rec in records:
+                                        success, err = save_staged_stop_location_update(rec)
+                                        if not success:
+                                            st.error(err)
+                                            break
+                                    else:
+                                        st.success(f"Saved {len(records)}")
+                                        st.rerun()
+                    
+                    # Quick Actions: Postpone / Cancel per staged item
+                    if staged_updates:
+                        st.divider()
+                        st.subheader("⚡ Quick Actions")
+                        for u in staged_updates:
+                            is_complete, _ = check_stop_location_update_complete(u)
+                            status = "✅" if is_complete else "⚠️"
+                            col1, col2, col3 = st.columns([3, 1, 1])
+                            with col1:
+                                st.text(f"{status} Stop {u['stop_code']} - {u['current_stop_name']}")
+                            with col2:
+                                if st.button("⏸️ Postpone", key=f"postpone_loc_{u['id']}", help="Postpone indefinitely"):
+                                    success, err = update_stop_location_state(u['id'], 'POSTPONED', user_id, "Postponed indefinitely")
+                                    if success:
+                                        st.rerun()
+                                    else:
+                                        st.error(err)
+                            with col3:
+                                if st.button("❌ Cancel", key=f"cancel_loc_{u['id']}", help="Cancel this change"):
+                                    success, err = update_stop_location_state(u['id'], 'CANCELLED', user_id, "Cancelled")
+                                    if success:
+                                        st.rerun()
+                                    else:
+                                        st.error(err)
+                
+                # -----------------------------------------------------------------
+                # HISTORY TAB
+                # -----------------------------------------------------------------
+                with tab_history:
+                    st.subheader("Location Update History")
+                    
+                    if not (committed_updates or postponed_updates or cancelled_updates):
+                        st.info("No history found. Enable filters in sidebar to view.")
+                    else:
+                        tab_names = []
+                        if committed_updates:
+                            tab_names.append(f"✅ Committed ({len(committed_updates)})")
+                        if postponed_updates:
+                            tab_names.append(f"⏸️ Postponed ({len(postponed_updates)})")
+                        if cancelled_updates:
+                            tab_names.append(f"❌ Cancelled ({len(cancelled_updates)})")
                         
-                        if results:
-                            result_df = pd.DataFrame(results)
-                            st.success(f"✅ Converted {len(results)} coordinate(s)")
+                        if tab_names:
+                            history_tabs = st.tabs(tab_names)
+                            tab_idx = 0
                             
-                            if errors > 0:
-                                st.warning(f"⚠️ {errors} row(s) failed or were outside bounds")
+                            if committed_updates:
+                                with history_tabs[tab_idx]:
+                                    for u in committed_updates:
+                                        st.markdown(f"**Stop {u['stop_code']}** - {u['current_stop_name']} | Committed: {u['committed_report_date']}")
+                                tab_idx += 1
+                            
+                            if postponed_updates:
+                                with history_tabs[tab_idx]:
+                                    for u in postponed_updates:
+                                        col1, col2 = st.columns([3, 1])
+                                        with col1:
+                                            st.markdown(f"**Stop {u['stop_code']}** - {u['current_stop_name']}")
+                                        with col2:
+                                            if st.button("📝 Reactivate", key=f"reactivate_loc_{u['id']}"):
+                                                success, err = update_stop_location_state(u['id'], 'STAGED', user_id, "Reactivated")
+                                                if success:
+                                                    st.rerun()
+                                tab_idx += 1
+                            
+                            if cancelled_updates:
+                                with history_tabs[tab_idx]:
+                                    for u in cancelled_updates:
+                                        st.markdown(f"**Stop {u['stop_code']}** - {u['current_stop_name']} | {u['state_notes'] or 'Cancelled'}")
+                
+                # Commit preview for this report (same content as Commit Changes → Location Updates tab)
+                st.divider()
+                st.subheader("📋 Commit preview for this report")
+                _next = get_next_report_date(selected_report_date + timedelta(days=1))
+                _eligible_loc, _pending_loc = get_staged_stop_location_updates_for_report(selected_report_date, _next)
+                _render_commit_location_updates(_eligible_loc, _pending_loc, selected_report_date, _next)
+            
+            elif edit_mode == "Tools":
+                st.title("🛠️ Network Tools")
+                
+                tab_converter, tab_distance, tab_link_distance, tab_lookup = st.tabs([
+                    "🧮 Coordinate Converter",
+                    "📏 Distance Calculator",
+                    "🔗 Link Distance Calculator",
+                    "🔍 Quick Lookup"
+                ])
+                
+                # -----------------------------------------------------------------
+                # COORDINATE CONVERTER TAB
+                # -----------------------------------------------------------------
+                with tab_converter:
+                    st.subheader("SVY21 ↔ WGS84 Coordinate Converter")
+                    
+                    st.markdown("""
+                    Convert between Singapore's SVY21 projection and WGS84 (GPS) coordinates.
+                    
+                    | System | Format | Example |
+                    |--------|--------|---------|
+                    | **SVY21** | Easting (X), Northing (Y) | 28001.642, 38744.572 |
+                    | **WGS84** | Latitude, Longitude | 1.366666, 103.833333 |
+                    """)
+                    
+                    st.divider()
+                    
+                    conv_method = st.radio(
+                        "Conversion Method",
+                        ["Manual Entry", "Parse String", "Bulk Convert"],
+                        horizontal=True,
+                        key="editor_tools_conv_method"
+                    )
+                    
+                    if conv_method == "Manual Entry":
+                        st.markdown("#### Enter SVY21 Coordinates")
+                        
+                        col1, col2 = st.columns(2)
+                        with col1:
+                            manual_easting = st.number_input(
+                                "Easting (X)",
+                                value=28001.642,
+                                format="%.3f",
+                                help="X coordinate in meters",
+                                key="editor_tools_manual_easting"
+                            )
+                        with col2:
+                            manual_northing = st.number_input(
+                                "Northing (Y)",
+                                value=38744.572,
+                                format="%.3f",
+                                help="Y coordinate in meters",
+                                key="editor_tools_manual_northing"
+                            )
+                        
+                        if st.button("🔄 Convert to WGS84", type="primary", key="editor_tools_manual_convert"):
+                            if manual_easting > 0 and manual_northing > 0:
+                                try:
+                                    lat, lon = svy21_to_wgs84(manual_northing, manual_easting)
+                                    
+                                    if is_valid_wgs84_singapore(lat, lon):
+                                        st.success("✅ Conversion Successful")
+                                        
+                                        col1, col2 = st.columns(2)
+                                        with col1:
+                                            st.metric("Latitude", f"{lat:.6f}")
+                                        with col2:
+                                            st.metric("Longitude", f"{lon:.6f}")
+                                        
+                                        st.divider()
+                                        st.markdown("**Copy-ready formats:**")
+                                        
+                                        st.code(f"{lat:.6f}, {lon:.6f}", language=None)
+                                        st.code(f"Lat: {lat:.6f}\nLon: {lon:.6f}", language=None)
+                                    else:
+                                        st.error("⚠️ Result is outside Singapore bounds. Check your input.")
+                                except Exception as e:
+                                    st.error(f"Conversion error: {e}")
+                            else:
+                                st.warning("Please enter valid positive coordinates.")
+                    
+                    elif conv_method == "Parse String":
+                        st.markdown("#### Parse Coordinate String")
+                        
+                        st.markdown("""
+                        Paste any coordinate format and the system will auto-detect and convert:
+                        - `28001.642, 38744.572` (SVY21)
+                        - `1.366666, 103.833333` (WGS84)
+                        - `N 38744.572 E 28001.642` (Labeled SVY21)
+                        - `Lat: 1.366666 Long: 103.833333` (Labeled WGS84)
+                        """)
+                        
+                        parse_input = st.text_area(
+                            "Paste coordinates here",
+                            height=100,
+                            placeholder="e.g., N 38744.572 E 28001.642",
+                            key="editor_tools_parse_input"
+                        )
+                        
+                        if st.button("🔍 Parse & Convert", type="primary", key="editor_tools_parse_convert"):
+                            if parse_input:
+                                # Clean input
+                                parse_input = clean_input_string(parse_input)
+                                
+                                lat, lon = parse_coordinate_string(parse_input)
+                                
+                                if lat is not None and lon is not None:
+                                    if is_valid_wgs84_singapore(lat, lon):
+                                        st.success("✅ Parsed Successfully")
+                                        
+                                        col1, col2 = st.columns(2)
+                                        with col1:
+                                            st.metric("Latitude", f"{lat:.6f}")
+                                        with col2:
+                                            st.metric("Longitude", f"{lon:.6f}")
+                                        
+                                        st.code(f"{lat:.6f}, {lon:.6f}", language=None)
+                                    else:
+                                        st.error("⚠️ Parsed coordinates are outside Singapore bounds.")
+                                else:
+                                    st.error("❌ Could not parse the input. Please check the format.")
+                            else:
+                                st.warning("Please enter coordinates to parse.")
+                    
+                    elif conv_method == "Bulk Convert":
+                        st.markdown("#### Bulk Convert SVY21 to WGS84")
+                        
+                        st.markdown("Paste multiple coordinates (one per row) or use the data editor.")
+                        
+                        bulk_df = st.data_editor(
+                            pd.DataFrame({
+                                'Easting (X)': pd.Series(dtype='float64'),
+                                'Northing (Y)': pd.Series(dtype='float64'),
+                                'Latitude': pd.Series(dtype='float64'),
+                                'Longitude': pd.Series(dtype='float64')
+                            }),
+                            num_rows="dynamic",
+                            width='stretch',
+                            key="editor_tools_bulk_editor",
+                            column_config={
+                                "Easting (X)": st.column_config.NumberColumn(format="%.3f"),
+                                "Northing (Y)": st.column_config.NumberColumn(format="%.3f"),
+                                "Latitude": st.column_config.NumberColumn(format="%.6f", disabled=True),
+                                "Longitude": st.column_config.NumberColumn(format="%.6f", disabled=True)
+                            }
+                        )
+                        
+                        if st.button("🔄 Convert All", type="primary", key="editor_tools_bulk_convert"):
+                            if not bulk_df.empty:
+                                results = []
+                                errors = 0
+                                
+                                for idx, row in bulk_df.iterrows():
+                                    easting = row['Easting (X)']
+                                    northing = row['Northing (Y)']
+                                    
+                                    if pd.notna(easting) and pd.notna(northing) and easting > 0 and northing > 0:
+                                        try:
+                                            lat, lon = svy21_to_wgs84(northing, easting)
+                                            if is_valid_wgs84_singapore(lat, lon):
+                                                results.append({
+                                                    'Easting (X)': easting,
+                                                    'Northing (Y)': northing,
+                                                    'Latitude': lat,
+                                                    'Longitude': lon
+                                                })
+                                            else:
+                                                errors += 1
+                                        except:
+                                            errors += 1
+                                
+                                if results:
+                                    result_df = pd.DataFrame(results)
+                                    st.success(f"✅ Converted {len(results)} coordinate(s)")
+                                    
+                                    if errors > 0:
+                                        st.warning(f"⚠️ {errors} row(s) failed or were outside bounds")
+                                    
+                                    st.dataframe(
+                                        result_df,
+                                        width='stretch',
+                                        hide_index=True,
+                                        column_config={
+                                            "Easting (X)": st.column_config.NumberColumn(format="%.3f"),
+                                            "Northing (Y)": st.column_config.NumberColumn(format="%.3f"),
+                                            "Latitude": st.column_config.NumberColumn(format="%.6f"),
+                                            "Longitude": st.column_config.NumberColumn(format="%.6f")
+                                        }
+                                    )
+                                    
+                                    # Download option
+                                    csv = result_df.to_csv(index=False)
+                                    st.download_button(
+                                        label="📥 Download Results (CSV)",
+                                        data=csv,
+                                        file_name="converted_coordinates.csv",
+                                        mime="text/csv"
+                                    )
+                                else:
+                                    st.error("No valid coordinates to convert.")
+                            else:
+                                st.warning("Please enter coordinates in the table.")
+                
+                # -----------------------------------------------------------------
+                # DISTANCE CALCULATOR TAB
+                # -----------------------------------------------------------------
+                with tab_distance:
+                    st.subheader("📏 Distance Calculator")
+                    
+                    st.markdown("Calculate straight-line distance between two points.")
+                    st.caption("Enter coordinates as numbers or as strings (e.g., '1.3521, 103.8198' or '28001.642, 38744.572' for SVY21)")
+                    
+                    col1, col2 = st.columns(2)
+                    
+                    with col1:
+                        st.markdown("**Point A**")
+                        point_a_input = st.text_input("Coordinates (string or number)", placeholder="e.g., 1.3521, 103.8198", key="editor_dist_point_a")
+                        
+                        # Try to parse string input first
+                        parsed_lat1, parsed_lon1 = None, None
+                        if point_a_input:
+                            parsed_lat1, parsed_lon1 = parse_coordinate_string(point_a_input)
+                            if parsed_lat1 is not None and parsed_lon1 is not None:
+                                st.success(f"✅ Parsed: {parsed_lat1:.6f}, {parsed_lon1:.6f}")
+                            else:
+                                st.warning("⚠️ Could not parse coordinates. Using number inputs below.")
+                        
+                        # Always show number inputs as fallback or for direct entry
+                        default_lat1 = parsed_lat1 if parsed_lat1 is not None else 1.3521
+                        default_lon1 = parsed_lon1 if parsed_lon1 is not None else 103.8198
+                        dist_lat1 = st.number_input("Latitude", value=default_lat1, format="%.6f", key="editor_dist_lat1")
+                        dist_lon1 = st.number_input("Longitude", value=default_lon1, format="%.6f", key="editor_dist_lon1")
+                    
+                    with col2:
+                        st.markdown("**Point B**")
+                        point_b_input = st.text_input("Coordinates (string or number)", placeholder="e.g., 1.3621, 103.8298", key="editor_dist_point_b")
+                        
+                        # Try to parse string input first
+                        parsed_lat2, parsed_lon2 = None, None
+                        if point_b_input:
+                            parsed_lat2, parsed_lon2 = parse_coordinate_string(point_b_input)
+                            if parsed_lat2 is not None and parsed_lon2 is not None:
+                                st.success(f"✅ Parsed: {parsed_lat2:.6f}, {parsed_lon2:.6f}")
+                            else:
+                                st.warning("⚠️ Could not parse coordinates. Using number inputs below.")
+                        
+                        # Always show number inputs as fallback or for direct entry
+                        default_lat2 = parsed_lat2 if parsed_lat2 is not None else 1.3621
+                        default_lon2 = parsed_lon2 if parsed_lon2 is not None else 103.8298
+                        dist_lat2 = st.number_input("Latitude", value=default_lat2, format="%.6f", key="editor_dist_lat2")
+                        dist_lon2 = st.number_input("Longitude", value=default_lon2, format="%.6f", key="editor_dist_lon2")
+                    
+                    if st.button("📏 Calculate Distance", type="primary", key="editor_calc_distance"):
+                        # Haversine formula
+                        R = 6371000  # Earth's radius in meters
+                        
+                        lat1_rad = math.radians(dist_lat1)
+                        lat2_rad = math.radians(dist_lat2)
+                        delta_lat = math.radians(dist_lat2 - dist_lat1)
+                        delta_lon = math.radians(dist_lon2 - dist_lon1)
+                        
+                        a = math.sin(delta_lat / 2) ** 2 + math.cos(lat1_rad) * math.cos(lat2_rad) * math.sin(delta_lon / 2) ** 2
+                        c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+                        distance_m = R * c
+                        
+                        st.success("✅ Distance Calculated")
+                        
+                        col1, col2, col3 = st.columns(3)
+                        col1.metric("Meters", f"{distance_m:.2f} m")
+                        col2.metric("Kilometers", f"{distance_m / 1000:.3f} km")
+                        col3.metric("Approx. Walk Time", f"{distance_m / 80:.0f} mins")  # ~80m/min walking
+                
+                # -----------------------------------------------------------------
+                # LINK DISTANCE CALCULATOR TAB (NEW)
+                # -----------------------------------------------------------------
+                with tab_link_distance:
+                    st.subheader("🔗 Link Distance Calculator")
+                    
+                    st.markdown("""
+                    Calculate the average distance of links from 2-3 measurements per link.
+                    Enter multiple links in the table below. For each link, provide 2-3 distance measurements.
+                    The tool will calculate averages and flag deviations, then allow quick addition to remeasurements or service variations.
+                    """)
+                    
+                    st.divider()
+                    
+                    # Initialize empty dataframe if not in session state
+                    if 'link_dist_calc_df' not in st.session_state:
+                        st.session_state.link_dist_calc_df = pd.DataFrame({
+                            'From Bus Stop Code': pd.Series(dtype='int64'),
+                            'From Bus Stop Description': pd.Series(dtype='str'),
+                            'To Bus Stop Code': pd.Series(dtype='int64'),
+                            'To Bus Stop Description': pd.Series(dtype='str'),
+                            'Distance 1 (km)': pd.Series(dtype='float64'),
+                            'Distance 2 (km)': pd.Series(dtype='float64'),
+                            'Distance 3 (km)': pd.Series(dtype='float64')
+                        })
+                    
+                    # Data editor
+                    edited_df = st.data_editor(
+                        st.session_state.link_dist_calc_df,
+                        num_rows="dynamic",
+                        width='stretch',
+                        key="link_dist_editor",
+                        column_config={
+                            "From Bus Stop Code": st.column_config.NumberColumn(format="%d", required=True),
+                            "From Bus Stop Description": st.column_config.TextColumn(required=True),
+                            "To Bus Stop Code": st.column_config.NumberColumn(format="%d", required=True),
+                            "To Bus Stop Description": st.column_config.TextColumn(required=True),
+                            "Distance 1 (km)": st.column_config.NumberColumn(format="%.4f", min_value=0.0, required=True),
+                            "Distance 2 (km)": st.column_config.NumberColumn(format="%.4f", min_value=0.0, required=True),
+                            "Distance 3 (km)": st.column_config.NumberColumn(format="%.4f", min_value=0.0, required=False)
+                        }
+                    )
+                    
+                    col1, col2 = st.columns([1, 5])
+                    with col1:
+                        if st.button("📊 Calculate", type="primary", key="link_dist_calc_btn"):
+                            # Process calculations
+                            results = []
+                            errors = []
+                            
+                            for idx, row in edited_df.iterrows():
+                                # Validate required fields
+                                if pd.isna(row['From Bus Stop Code']) or pd.isna(row['To Bus Stop Code']):
+                                    errors.append(f"Row {idx+1}: Missing stop codes")
+                                    continue
+                                
+                                if pd.isna(row['Distance 1 (km)']) or pd.isna(row['Distance 2 (km)']):
+                                    errors.append(f"Row {idx+1}: Need at least 2 distance measurements")
+                                    continue
+                                
+                                # Collect measurements (filter out NaN/zero)
+                                measurements = []
+                                if pd.notna(row['Distance 1 (km)']) and row['Distance 1 (km)'] > 0:
+                                    measurements.append(row['Distance 1 (km)'])
+                                if pd.notna(row['Distance 2 (km)']) and row['Distance 2 (km)'] > 0:
+                                    measurements.append(row['Distance 2 (km)'])
+                                if pd.notna(row['Distance 3 (km)']) and row['Distance 3 (km)'] > 0:
+                                    measurements.append(row['Distance 3 (km)'])
+                                
+                                if len(measurements) < 2:
+                                    errors.append(f"Row {idx+1}: Need at least 2 valid measurements")
+                                    continue
+                                
+                                # Calculate average
+                                avg_distance = sum(measurements) / len(measurements)
+                                
+                                # Calculate deviations
+                                deviations = [abs(m - avg_distance) for m in measurements]
+                                max_deviation = max(deviations)
+                                min_deviation = min(deviations)
+                                
+                                # Calculate standard deviation
+                                if len(measurements) > 2:
+                                    variance = sum((m - avg_distance) ** 2 for m in measurements) / len(measurements)
+                                    std_dev = math.sqrt(variance)
+                                else:
+                                    std_dev = max_deviation / 2  # Approximate for 2 measurements
+                                
+                                # Calculate percentage deviation
+                                percent_deviations = [(abs(m - avg_distance) / avg_distance * 100) if avg_distance > 0 else 0 for m in measurements]
+                                max_percent_dev = max(percent_deviations)
+                                
+                                # Determine if deviation is too big
+                                threshold_percent = 5.0
+                                threshold_absolute = 0.05  # 50 meters
+                                is_deviation_too_big = max_percent_dev > threshold_percent or max_deviation > threshold_absolute
+                                
+                                results.append({
+                                    'start_code': int(row['From Bus Stop Code']),
+                                    'end_code': int(row['To Bus Stop Code']),
+                                    'start_name': row['From Bus Stop Description'],
+                                    'end_name': row['To Bus Stop Description'],
+                                    'measurements': measurements,
+                                    'avg_distance': avg_distance,
+                                    'deviations': deviations,
+                                    'percent_deviations': percent_deviations,
+                                    'max_deviation': max_deviation,
+                                    'min_deviation': min_deviation,
+                                    'max_percent_dev': max_percent_dev,
+                                    'std_dev': std_dev,
+                                    'is_deviation_too_big': is_deviation_too_big
+                                })
+                            
+                            # Store results in session state
+                            st.session_state.link_dist_calc_df = edited_df
+                            st.session_state.link_dist_calc_results = results
+                            
+                            if errors:
+                                for err in errors:
+                                    st.error(err)
+                            
+                            if results:
+                                st.success(f"✅ Calculated {len(results)} link(s)")
+                            
+                            st.rerun()
+                    with col2:
+                        if st.button("🗑️ Clear Table", type="secondary", key="link_dist_clear_btn"):
+                            st.session_state.link_dist_calc_df = pd.DataFrame({
+                                'From Bus Stop Code': pd.Series(dtype='int64'),
+                                'From Bus Stop Description': pd.Series(dtype='str'),
+                                'To Bus Stop Code': pd.Series(dtype='int64'),
+                                'To Bus Stop Description': pd.Series(dtype='str'),
+                                'Distance 1 (km)': pd.Series(dtype='float64'),
+                                'Distance 2 (km)': pd.Series(dtype='float64'),
+                                'Distance 3 (km)': pd.Series(dtype='float64')
+                            })
+                            if 'link_dist_calc_results' in st.session_state:
+                                del st.session_state.link_dist_calc_results
+                            st.rerun()
+                    
+                    # Process calculations if results exist
+                    if 'link_dist_calc_results' in st.session_state and st.session_state.link_dist_calc_results:
+                        st.divider()
+                        st.markdown("### 📊 Calculation Results")
+                        
+                        results = st.session_state.link_dist_calc_results
+                        stored_df = st.session_state.link_dist_calc_df
+                        
+                        for idx, result in enumerate(results):
+                            start_code = result['start_code']
+                            end_code = result['end_code']
+                            
+                            with st.expander(f"🔗 Link {start_code} → {end_code} | Avg: {result['avg_distance']:.4f} km", expanded=True):
+                                # Metrics
+                                col1, col2, col3, col4 = st.columns(4)
+                                col1.metric("Average Distance", f"{result['avg_distance']:.4f} km")
+                                col2.metric("Max Deviation", f"{result['max_deviation']:.4f} km")
+                                col3.metric("Max % Deviation", f"{result['max_percent_dev']:.2f}%")
+                                col4.metric("Status", "⚠️ High Dev" if result['is_deviation_too_big'] else "✅ OK")
+                                
+                                # Measurement details
+                                st.markdown("**Measurement Details:**")
+                                meas_details_df = pd.DataFrame({
+                                    'Measurement': [f"#{i+1}" for i in range(len(result['measurements']))],
+                                    'Distance (km)': [f"{m:.4f}" for m in result['measurements']],
+                                    'Deviation (km)': [f"{d:.4f}" for d in result['deviations']],
+                                    'Deviation (%)': [f"{p:.2f}%" for p in result['percent_deviations']]
+                                })
+                                st.dataframe(meas_details_df, width='stretch', hide_index=True)
+                                
+                                # Warning if deviation too big
+                                if result['is_deviation_too_big']:
+                                    st.warning(f"⚠️ Large deviation detected! Max: {result['max_deviation']:.4f} km ({result['max_deviation']*1000:.1f} m) or {result['max_percent_dev']:.2f}%")
+                                
+                                st.divider()
+                                
+                                # Action buttons
+                                col1, col2 = st.columns(2)
+                                
+                                with col1:
+                                    st.markdown("**Add to Remeasurements:**")
+                                    # Get current link info
+                                    current_link = get_link_by_codes(start_code, end_code, selected_report_date)
+                                    
+                                    if current_link is not None:
+                                        rem_description = st.text_input(
+                                            "Brief description of change (optional)",
+                                            key=f"add_rem_desc_{idx}",
+                                            placeholder="e.g. road realignment, new measurement"
+                                        )
+                                        if st.button(f"➕ Add Remeasurement", key=f"add_remeasure_{idx}", type="primary"):
+                                            # Create remeasurement record
+                                            rem_record = {
+                                                'id': str(uuid.uuid4()),
+                                                'start_code': start_code,
+                                                'end_code': end_code,
+                                                'start_name': result['start_name'],
+                                                'end_name': result['end_name'],
+                                                'current_fare_distance': current_link['FARE_DISTANCE_KM'] if pd.notna(current_link['FARE_DISTANCE_KM']) else None,
+                                                'current_phys_distance': current_link['PHYSICAL_DISTANCE_KM'] if pd.notna(current_link['PHYSICAL_DISTANCE_KM']) else 0.0,
+                                                'new_distance': result['avg_distance'],
+                                                'distance_change': result['avg_distance'] - (current_link['PHYSICAL_DISTANCE_KM'] if pd.notna(current_link['PHYSICAL_DISTANCE_KM']) else 0.0),
+                                                'effective_date': None,  # User can set later
+                                                'report_date': None,
+                                                'description_of_change': (rem_description or '').strip() or None,
+                                                'staged_by': user_id,
+                                                'staged_at': pd.Timestamp.now().isoformat()
+                                            }
+                                            
+                                            # Load existing and add new
+                                            existing = load_staged_remeasurements(states=['STAGED'])
+                                            existing.append(rem_record)
+                                            
+                                            success, err = save_staged_remeasurements(existing)
+                                            if success:
+                                                st.success(f"✅ Added to remeasurements! Go to Link Remeasurement to set effective date.")
+                                                st.rerun()
+                                            else:
+                                                st.error(f"Error: {err}")
+                                    else:
+                                        st.warning(f"Link {start_code} → {end_code} not found in database. Cannot add to remeasurements.")
+                                
+                                with col2:
+                                    st.markdown("**Add to Service Variation:**")
+                                    # Get pending service variations
+                                    pending_variations = load_staged_service_variations(states=['STAGED'])
+                                    # Filter to only drafts (direction != 0)
+                                    drafts = [v for v in pending_variations if v['direction'] != 0]
+                                    
+                                    if drafts:
+                                        var_options = {}
+                                        for var in drafts:
+                                            date_str = var['effective_date'].strftime('%d-%b-%Y') if var['effective_date'] else "No Date"
+                                            label = f"Svc {var['service_num']} Dir {var['direction']} ({date_str})"
+                                            var_options[label] = var
+                                        
+                                        selected_var_label = st.selectbox(
+                                            "Select Variation",
+                                            options=list(var_options.keys()),
+                                            key=f"select_var_{idx}"
+                                        )
+                                        
+                                        if st.button(f"➕ Add to Variation", key=f"add_var_{idx}", type="primary"):
+                                            selected_var = var_options[selected_var_label]
+                                            
+                                            # Update the service variation's new_links
+                                            route_data = selected_var['route_data'].copy()
+                                            new_links = route_data.get('new_links', [])
+                                            
+                                            # Check if link already exists
+                                            if not any(l['start_code'] == start_code and l['end_code'] == end_code for l in new_links):
+                                                new_links.append({
+                                                    'start_code': start_code,
+                                                    'end_code': end_code,
+                                                    'distance': round(result['avg_distance'], 2)
+                                                })
+                                                
+                                                route_data['new_links'] = new_links
+                                                
+                                                updated_var = {
+                                                    'id': selected_var['id'],
+                                                    'effective_date': selected_var['effective_date'],
+                                                    'report_date': selected_var['report_date'],
+                                                    'route_data': route_data
+                                                }
+                                                
+                                                success, err = update_staged_service_variation(updated_var)
+                                                if success:
+                                                    st.success(f"✅ Added to service variation!")
+                                                    st.rerun()
+                                                else:
+                                                    st.error(f"Error: {err}")
+                                            else:
+                                                st.warning("Link already exists in this variation.")
+                                    else:
+                                        st.info("No pending service variations (drafts) found. Create one in Service Variation first.")
+                        
+                        # Clear results button
+                        if st.button("🗑️ Clear Results", key="clear_results_btn"):
+                            if 'link_dist_calc_results' in st.session_state:
+                                del st.session_state.link_dist_calc_results
+                            st.rerun()
+                
+                # -----------------------------------------------------------------
+                # QUICK LOOKUP TAB
+                # -----------------------------------------------------------------
+                with tab_lookup:
+                    st.subheader("🔍 Quick Lookup")
+                    
+                    st.markdown("Quickly look up entity details by code/number.")
+                    
+                    lookup_type = st.radio(
+                        "Lookup Type",
+                        ["Stop", "Link", "Service"],
+                        horizontal=True,
+                        key="editor_lookup_type"
+                    )
+                    
+                    if lookup_type == "Stop":
+                        lookup_code = st.text_input("Stop Code", placeholder="e.g., 51031", key="editor_lookup_stop_code")
+                        
+                        if st.button("🔍 Lookup", key="editor_lookup_stop_btn"):
+                            if lookup_code:
+                                try:
+                                    stop_code = int(lookup_code)
+                                    stop = get_stop_by_code(stop_code, selected_report_date)
+                                    
+                                    if stop is not None:
+                                        st.success(f"✅ Found Stop {stop_code}")
+                                        
+                                        col1, col2 = st.columns(2)
+                                        with col1:
+                                            st.markdown(f"""
+                                            **Name:** {stop['BUS_STOP_NAME']}  
+                                            **Road:** {stop['ROAD_NAME']}  
+                                            **Marker ID:** {stop['MARKER_ID'] or '-'}
+                                            """)
+                                        with col2:
+                                            st.markdown(f"""
+                                            **Latitude:** {stop['LATITUDE']:.6f}  
+                                            **Longitude:** {stop['LONGITUDE']:.6f}  
+                                            **Has PIDS:** {'✅' if stop['HAS_PIDS'] else '❌'}
+                                            """)
+                                        
+                                        st.code(f"{stop['LATITUDE']:.6f}, {stop['LONGITUDE']:.6f}")
+                                    else:
+                                        st.error(f"Stop {stop_code} not found")
+                                except ValueError:
+                                    st.error("Invalid stop code")
+                    
+                    elif lookup_type == "Link":
+                        col1, col2 = st.columns(2)
+                        with col1:
+                            lookup_start = st.text_input("Start Stop", placeholder="e.g., 51031", key="editor_lookup_link_start")
+                        with col2:
+                            lookup_end = st.text_input("End Stop", placeholder="e.g., 51039", key="editor_lookup_link_end")
+                        
+                        if st.button("🔍 Lookup", key="editor_lookup_link_btn"):
+                            if lookup_start and lookup_end:
+                                try:
+                                    start_code = int(lookup_start)
+                                    end_code = int(lookup_end)
+                                    link = get_link_by_codes(start_code, end_code, selected_report_date)
+                                    
+                                    if link is not None:
+                                        st.success(f"✅ Found Link {start_code} → {end_code}")
+                                        
+                                        col1, col2 = st.columns(2)
+                                        col1.metric("Physical Distance", f"{link['PHYSICAL_DISTANCE_KM']:.2f} km" if pd.notna(link['PHYSICAL_DISTANCE_KM']) else '-')
+                                        col2.metric("Fare Distance", f"{link['FARE_DISTANCE_KM']:.2f} km" if pd.notna(link['FARE_DISTANCE_KM']) else '-')
+                                    else:
+                                        st.error(f"Link {start_code} → {end_code} not found")
+                                except ValueError:
+                                    st.error("Invalid stop codes")
+                    
+                    elif lookup_type == "Service":
+                        col1, col2 = st.columns(2)
+                        with col1:
+                            lookup_svc = st.text_input("Service Number", placeholder="e.g., 54", key="editor_lookup_svc_num")
+                        with col2:
+                            lookup_dir = st.selectbox("Direction", options=[1, 2], key="editor_lookup_svc_dir")
+                        
+                        if st.button("🔍 Lookup", key="editor_lookup_svc_btn"):
+                            if lookup_svc:
+                                svc = get_service_by_number_direction(lookup_svc, lookup_dir, selected_report_date)
+                                
+                                if svc is not None and not svc.empty:
+                                    svc_row = svc.iloc[0]
+                                    st.success(f"✅ Found Service {lookup_svc} Dir {lookup_dir}")
+                                    
+                                    col1, col2 = st.columns(2)
+                                    with col1:
+                                        st.markdown(f"""
+                                        **Service ID:** {svc_row['SERVICE_INTERNAL_ID']}  
+                                        **Operator:** {format_operator(svc_row['OPERATOR_ID'])}  
+                                        **Variant:** {svc_row['VARIANT']}
+                                        """)
+                                    with col2:
+                                        st.markdown(f"""
+                                        **Active:** {'✅' if svc_row['IS_SERVICE_ACTIVE'] else '❌'}  
+                                        **Effective:** {svc_row['EFFECTIVE_DATE']}
+                                        """)
+                                    
+                                    # Show route summary
+                                    route = get_service_route(svc_row['SERVICE_INTERNAL_ID'], selected_report_date)
+                                    if not route.empty:
+                                        st.caption(f"**Route:** {len(route)} stops | {route.iloc[0]['BUS_STOP_NAME']} → {route.iloc[-1]['BUS_STOP_NAME']}")
+                                else:
+                                    st.error(f"Service {lookup_svc} Dir {lookup_dir} not found")
+
+elif app_mode == "Commit Changes":
+    _can_commit = st.session_state.user["role"] in ("manager", "admin")
+    if not _can_commit:
+        st.warning("Access denied. You do not have permission to commit changes.")
+    if _can_commit:
+            st.title("📤 Commit Changes")
+            
+            previous_report_date = get_previous_report_date_from_db(selected_report_date)
+            
+            if previous_report_date:
+                # Convert to date object if it's a string
+                if isinstance(previous_report_date, str):
+                    previous_report_date = pd.to_datetime(previous_report_date).date()
+                elif not isinstance(previous_report_date, date):
+                    previous_report_date = pd.to_datetime(previous_report_date).date()
+                
+                st.markdown(f"""
+                **Report Date:** {selected_report_date.strftime("%d %b %Y")}  
+                **Previous Report:** {previous_report_date.strftime("%d %b %Y")}  
+                **Including changes effective:** {previous_report_date.strftime("%d %b")} → {selected_report_date.strftime("%d %b %Y")}
+                """)
+            else:
+                st.markdown(f"""
+                **Report Date:** {selected_report_date.strftime("%d %b %Y")}  
+                **Previous Report:** None (first report)  
+                **Including changes effective:** All up to {selected_report_date.strftime("%d %b %Y")}
+                """)
+                previous_report_date = date(1900, 1, 1)  # Include all changes
+            
+            st.divider()
+            
+            # Get eligible and pending changes
+            next_report_date = get_next_report_date(selected_report_date + timedelta(days=1))
+            
+            eligible_relocations, pending_relocations = get_staged_relocations_for_report(selected_report_date, previous_report_date)
+            eligible_remeasurements, pending_remeasurements = get_staged_remeasurements_for_report(selected_report_date, previous_report_date)
+            eligible_service_vars, pending_service_vars = get_staged_service_variations_for_report(selected_report_date, next_report_date)
+            eligible_loc_updates, pending_loc_updates = get_staged_stop_location_updates_for_report(selected_report_date, next_report_date)
+            
+            # Summary metrics
+            col1, col2, col3, col4, col5 = st.columns(5)
+            col1.metric("Relocations", len(eligible_relocations), f"{len(pending_relocations)} pending")
+            col2.metric("Remeasurements", len(eligible_remeasurements), f"{len(pending_remeasurements)} pending")
+            col3.metric("Service Variations", len(eligible_service_vars), f"{len(pending_service_vars)} pending")
+            col4.metric("Location Updates", len(eligible_loc_updates), f"{len(pending_loc_updates)} pending")
+            
+            total_eligible = len(eligible_relocations) + len(eligible_remeasurements) + len(eligible_service_vars) + len(eligible_loc_updates)
+            col5.metric("Total for Report", total_eligible)
+            
+            st.divider()
+            
+            # Tabs for each change type
+            tab_relocations, tab_remeasurements, tab_service_var, tab_loc_updates, tab_summary = st.tabs([
+                f"🚏 Relocations ({len(eligible_relocations)})",
+                f"🔗 Remeasurements ({len(eligible_remeasurements)})",
+                f"🚌 Service Variations ({len(eligible_service_vars)})",
+                f"📍 Location Updates ({len(eligible_loc_updates)})",
+                "📋 Summary"
+            ])
+            
+            # =========================================================================
+            # RELOCATIONS TAB
+            # =========================================================================
+            with tab_relocations:
+                warning_days = int(st.session_state.get("relocation_end_warning_days", RELOCATION_END_WARNING_DEFAULT_DAYS))
+                _render_commit_relocations(eligible_relocations, pending_relocations, previous_report_date, selected_report_date, warning_days)
+            
+            # =========================================================================
+            # REMEASUREMENTS TAB
+            # =========================================================================
+            with tab_remeasurements:
+                _render_commit_remeasurements(eligible_remeasurements, pending_remeasurements, previous_report_date, selected_report_date)
+            
+            # =========================================================================
+            # SERVICE VARIATIONS TAB
+            # =========================================================================
+            with tab_service_var:
+                _render_commit_service_variations(eligible_service_vars, pending_service_vars, selected_report_date, next_report_date)
+        
+            # =========================================================================
+            # LOCATION UPDATE TAB
+            # =========================================================================
+            with tab_loc_updates:
+                _render_commit_location_updates(eligible_loc_updates, pending_loc_updates, selected_report_date, next_report_date)
+        
+            # =========================================================================
+            # SUMMARY & PREVIEW TAB
+            # =========================================================================
+            with tab_summary:
+                st.subheader("Commit Summary & Preview")
+                
+                # Get complete items only
+                complete_relocations = [r for r in eligible_relocations if check_relocation_complete(r)[0]]
+                complete_remeasurements = eligible_remeasurements
+                
+                # Service variations: split eligible into complete vs incomplete
+                complete_vars = []
+                incomplete_vars = []
+                for var in eligible_service_vars:
+                    is_complete, missing, _ = check_service_variation_complete(var)
+                    if is_complete:
+                        complete_vars.append(var)
+                    else:
+                        incomplete_vars.append((var, missing))
+                
+                incomplete_count = len(eligible_relocations) - len(complete_relocations)
+                incomplete_sv_count = len(incomplete_vars)
+                
+                st.markdown(f"""
+                **Report Date:** {selected_report_date.strftime("%d %b %Y")}
+                
+                | Change Type | Ready | Incomplete | Pending |
+                |-------------|-------|------------|---------|
+                | Relocations | {len(complete_relocations)} | {incomplete_count} | {len(pending_relocations)} |
+                | Remeasurements | {len(complete_remeasurements)} | 0 | {len(pending_remeasurements)} |
+                | Service Variations | {len(complete_vars)} | {incomplete_sv_count} | {len(pending_service_vars)} |
+                """)
+                
+                total_ready = len(complete_relocations) + len(complete_remeasurements) + len(complete_vars)
+                total_links = sum(len(r['link_changes']) for r in complete_relocations)
+                
+                st.divider()
+                
+                if total_ready == 0:
+                    st.warning("No changes ready to commit for this report date.")
+                else:
+                    # =====================================================================
+                    # PREVIEW SECTION
+                    # =====================================================================
+                    st.subheader("👁️ Preview Changes")
+                    st.caption("This shows how the data will appear in Network Explorer after commit.")
+                    
+                    preview_tab_stops, preview_tab_links, preview_service_var = st.tabs(["🚏 Stop Changes", "🔗 Link Changes", "📊 Service Variation"])
+                    
+                    # -----------------------------------------------------------------
+                    # STOPS PREVIEW
+                    # -----------------------------------------------------------------
+                    with preview_tab_stops:
+                        if not complete_relocations:
+                            st.info("No stop changes to preview.")
+                        else:
+                            for rel in complete_relocations:
+                                st.markdown(f"##### Stop {rel['stop_code']}")
+                                
+                                col_before, col_arrow, col_after = st.columns([5, 1, 5])
+                                
+                                with col_before:
+                                    st.caption("**BEFORE**")
+                                    current = rel['current_stop']
+                                    before_df = pd.DataFrame([{
+                                        'Field': field,
+                                        'Value': value
+                                    } for field, value in [
+                                        ('Stop Code', current.get('BUS_STOP_CODE')),
+                                        ('Name', current.get('BUS_STOP_NAME')),
+                                        ('Road', current.get('ROAD_NAME')),
+                                        ('Latitude', f"{current.get('LATITUDE'):.6f}" if pd.notna(current.get('LATITUDE')) else 'N/A'),
+                                        ('Longitude', f"{current.get('LONGITUDE'):.6f}" if pd.notna(current.get('LONGITUDE')) else 'N/A'),
+                                        ('Has PIDS', '✅' if current.get('HAS_PIDS') else '❌'),
+                                        ('Has Light', '✅' if current.get('HAS_INDICATOR_LIGHT') else '❌'),
+                                    ]])
+                                    before_df['Value'] = before_df['Value'].astype('string')
+                                    st.dataframe(before_df, width='stretch', hide_index=True)
+                                
+                                with col_arrow:
+                                    st.markdown("<br><br><br>", unsafe_allow_html=True)
+                                    st.markdown("### →")
+                                
+                                with col_after:
+                                    st.caption("**AFTER**")
+                                    after_data = preview_stop_after_relocation(rel)
+                                    
+                                    # Highlight changes
+                                    name_changed = current.get('BUS_STOP_NAME') != rel['stop_name']
+                                    road_changed = current.get('ROAD_NAME') != rel['road_name']
+                                    lat_changed = current.get('LATITUDE') != rel['new_latitude']
+                                    lon_changed = current.get('LONGITUDE') != rel['new_longitude']
+                                    
+                                    description = format_relocation_description(rel['stop_code'], rel['road_name'], rel['status'])
+                                    
+                                    after_df = pd.DataFrame([{
+                                        'Field': field,
+                                        'Value': value,
+                                        'Changed': changed
+                                    } for field, value, changed in [
+                                        ('Stop Code', rel['stop_code'], ''),
+                                        ('Name', rel['stop_name'], '🔄' if name_changed else ''),
+                                        ('Road', rel['road_name'], '🔄' if road_changed else ''),
+                                        ('Latitude', f"{rel['new_latitude']:.6f}" if rel['new_latitude'] is not None else 'N/A', '🔄' if lat_changed else ''),
+                                        ('Longitude', f"{rel['new_longitude']:.6f}" if rel['new_longitude'] is not None else 'N/A', '🔄' if lon_changed else ''),
+                                        ('Has PIDS', '✅' if current.get('HAS_PIDS') else '❌', ''),
+                                        ('Has Light', '✅' if current.get('HAS_INDICATOR_LIGHT') else '❌', ''),
+                                        ('Description', description, '🔄'),
+                                    ]])
+                                    after_df['Value'] = after_df['Value'].astype('string')
+                                    st.dataframe(after_df, width='stretch', hide_index=True)
+                                
+                                st.caption(f"**Effective:** {rel['implementation_date']} | **Status:** {rel['status']} | **Movement:** {format_movement(rel['downstream_m'], rel['lateral_m'])}")
+                                st.divider()
+                    
+                    # -----------------------------------------------------------------
+                    # LINKS PREVIEW
+                    # -----------------------------------------------------------------
+                    with preview_tab_links:
+                        # Collect all link changes
+                        all_link_changes = []
+                        
+                        # From relocations
+                        for rel in complete_relocations:
+                            for lc in rel['link_changes']:
+                                current_link = get_current_link_info(int(lc['start_stop']), int(lc['end_stop']), selected_report_date)
+                                all_link_changes.append({
+                                    'source': 'Relocation',
+                                    'source_detail': f"Stop {rel['stop_code']}",
+                                    'start_code': int(lc['start_stop']),
+                                    'end_code': int(lc['end_stop']),
+                                    'start_name': current_link['START_STOP_NAME'] if current_link else '',
+                                    'end_name': current_link['END_STOP_NAME'] if current_link else '',
+                                    'current_fare': lc['current_fare_dist'],
+                                    'current_phys': lc['current_phys_dist'],
+                                    'new_fare': lc['new_fare_dist'],
+                                    'new_phys': lc['new_phys_dist'],
+                                    'effective_date': rel['implementation_date'],
+                                    'description': format_relocation_description(rel['stop_code'], rel['road_name'], rel['status'])
+                                })
+                        
+                        # From remeasurements
+                        for r in complete_remeasurements:
+                            current_fare = r.get('current_fare_distance')
+                            if current_fare is None or pd.isna(current_fare):
+                                new_fare = None
+                            else:
+                                new_fare = current_fare  # Fare distance unchanged for remeasurement
+                            
+                            all_link_changes.append({
+                                'source': 'Remeasurement',
+                                'source_detail': '',
+                                'start_code': r['start_code'],
+                                'end_code': r['end_code'],
+                                'start_name': r['start_name'],
+                                'end_name': r['end_name'],
+                                'current_fare': r['current_fare_distance'],
+                                'current_phys': r['current_phys_distance'],
+                                'new_fare': r['new_distance'],  # For remeasurement, fare = phys
+                                'new_phys': r['new_distance'],
+                                'effective_date': r['effective_date'],
+                                'description': 'Remeasurement of link'
+                            })
+                        
+                        if not all_link_changes:
+                            st.info("No link changes to preview.")
+                        else:
+                            st.caption(f"**{len(all_link_changes)} link(s)** will be updated")
+                            
+                            # Summary table
+                            preview_df = pd.DataFrame([{
+                                'Link': f"{lc['start_code']} → {lc['end_code']}",
+                                'From': lc['start_name'],
+                                'To': lc['end_name'],
+                                'Current Phys': f"{lc['current_phys']:.2f} km" if lc['current_phys'] is not None and not pd.isna(lc['current_phys']) else 'N/A',
+                                'New Phys': f"{lc['new_phys']:.2f} km",
+                                'Change': f"{(lc['new_phys'] - lc['current_phys']):+.2f} km" if lc['current_phys'] is not None and not pd.isna(lc['current_phys']) else 'N/A',
+                                'Fare': f"{lc['new_fare']:.2f} km" if lc['new_fare'] is not None and not pd.isna(lc['new_fare']) else 'N/A',
+                                'Description': lc['description'],
+                                'Effective': lc['effective_date']
+                            } for lc in all_link_changes])
                             
                             st.dataframe(
-                                result_df,
+                                preview_df,
                                 width='stretch',
                                 hide_index=True,
                                 column_config={
-                                    "Easting (X)": st.column_config.NumberColumn(format="%.3f"),
-                                    "Northing (Y)": st.column_config.NumberColumn(format="%.3f"),
-                                    "Latitude": st.column_config.NumberColumn(format="%.6f"),
-                                    "Longitude": st.column_config.NumberColumn(format="%.6f")
+                                    "Effective": st.column_config.DateColumn(),
+                                    "Description": st.column_config.TextColumn(width="large")
                                 }
                             )
                             
-                            # Download option
-                            csv = result_df.to_csv(index=False)
-                            st.download_button(
-                                label="📥 Download Results (CSV)",
-                                data=csv,
-                                file_name="converted_coordinates.csv",
-                                mime="text/csv"
-                            )
-                        else:
-                            st.error("No valid coordinates to convert.")
-                    else:
-                        st.warning("Please enter coordinates in the table.")
-        
-        # -----------------------------------------------------------------
-        # DISTANCE CALCULATOR TAB
-        # -----------------------------------------------------------------
-        with tab_distance:
-            st.subheader("📏 Distance Calculator")
-            
-            st.markdown("Calculate straight-line distance between two points.")
-            st.caption("Enter coordinates as numbers or as strings (e.g., '1.3521, 103.8198' or '28001.642, 38744.572' for SVY21)")
-            
-            col1, col2 = st.columns(2)
-            
-            with col1:
-                st.markdown("**Point A**")
-                point_a_input = st.text_input("Coordinates (string or number)", placeholder="e.g., 1.3521, 103.8198", key="editor_dist_point_a")
-                
-                # Try to parse string input first
-                parsed_lat1, parsed_lon1 = None, None
-                if point_a_input:
-                    parsed_lat1, parsed_lon1 = parse_coordinate_string(point_a_input)
-                    if parsed_lat1 is not None and parsed_lon1 is not None:
-                        st.success(f"✅ Parsed: {parsed_lat1:.6f}, {parsed_lon1:.6f}")
-                    else:
-                        st.warning("⚠️ Could not parse coordinates. Using number inputs below.")
-                
-                # Always show number inputs as fallback or for direct entry
-                default_lat1 = parsed_lat1 if parsed_lat1 is not None else 1.3521
-                default_lon1 = parsed_lon1 if parsed_lon1 is not None else 103.8198
-                dist_lat1 = st.number_input("Latitude", value=default_lat1, format="%.6f", key="editor_dist_lat1")
-                dist_lon1 = st.number_input("Longitude", value=default_lon1, format="%.6f", key="editor_dist_lon1")
-            
-            with col2:
-                st.markdown("**Point B**")
-                point_b_input = st.text_input("Coordinates (string or number)", placeholder="e.g., 1.3621, 103.8298", key="editor_dist_point_b")
-                
-                # Try to parse string input first
-                parsed_lat2, parsed_lon2 = None, None
-                if point_b_input:
-                    parsed_lat2, parsed_lon2 = parse_coordinate_string(point_b_input)
-                    if parsed_lat2 is not None and parsed_lon2 is not None:
-                        st.success(f"✅ Parsed: {parsed_lat2:.6f}, {parsed_lon2:.6f}")
-                    else:
-                        st.warning("⚠️ Could not parse coordinates. Using number inputs below.")
-                
-                # Always show number inputs as fallback or for direct entry
-                default_lat2 = parsed_lat2 if parsed_lat2 is not None else 1.3621
-                default_lon2 = parsed_lon2 if parsed_lon2 is not None else 103.8298
-                dist_lat2 = st.number_input("Latitude", value=default_lat2, format="%.6f", key="editor_dist_lat2")
-                dist_lon2 = st.number_input("Longitude", value=default_lon2, format="%.6f", key="editor_dist_lon2")
-            
-            if st.button("📏 Calculate Distance", type="primary", key="editor_calc_distance"):
-                # Haversine formula
-                R = 6371000  # Earth's radius in meters
-                
-                lat1_rad = math.radians(dist_lat1)
-                lat2_rad = math.radians(dist_lat2)
-                delta_lat = math.radians(dist_lat2 - dist_lat1)
-                delta_lon = math.radians(dist_lon2 - dist_lon1)
-                
-                a = math.sin(delta_lat / 2) ** 2 + math.cos(lat1_rad) * math.cos(lat2_rad) * math.sin(delta_lon / 2) ** 2
-                c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-                distance_m = R * c
-                
-                st.success("✅ Distance Calculated")
-                
-                col1, col2, col3 = st.columns(3)
-                col1.metric("Meters", f"{distance_m:.2f} m")
-                col2.metric("Kilometers", f"{distance_m / 1000:.3f} km")
-                col3.metric("Approx. Walk Time", f"{distance_m / 80:.0f} mins")  # ~80m/min walking
-        
-        # -----------------------------------------------------------------
-        # LINK DISTANCE CALCULATOR TAB (NEW)
-        # -----------------------------------------------------------------
-        with tab_link_distance:
-            st.subheader("🔗 Link Distance Calculator")
-            
-            st.markdown("""
-            Calculate the average distance of links from 2-3 measurements per link.
-            Enter multiple links in the table below. For each link, provide 2-3 distance measurements.
-            The tool will calculate averages and flag deviations, then allow quick addition to remeasurements or service variations.
-            """)
-            
-            st.divider()
-            
-            # Initialize empty dataframe if not in session state
-            if 'link_dist_calc_df' not in st.session_state:
-                st.session_state.link_dist_calc_df = pd.DataFrame({
-                    'From Bus Stop Code': pd.Series(dtype='int64'),
-                    'From Bus Stop Description': pd.Series(dtype='str'),
-                    'To Bus Stop Code': pd.Series(dtype='int64'),
-                    'To Bus Stop Description': pd.Series(dtype='str'),
-                    'Distance 1 (km)': pd.Series(dtype='float64'),
-                    'Distance 2 (km)': pd.Series(dtype='float64'),
-                    'Distance 3 (km)': pd.Series(dtype='float64')
-                })
-            
-            # Data editor
-            edited_df = st.data_editor(
-                st.session_state.link_dist_calc_df,
-                num_rows="dynamic",
-                width='stretch',
-                key="link_dist_editor",
-                column_config={
-                    "From Bus Stop Code": st.column_config.NumberColumn(format="%d", required=True),
-                    "From Bus Stop Description": st.column_config.TextColumn(required=True),
-                    "To Bus Stop Code": st.column_config.NumberColumn(format="%d", required=True),
-                    "To Bus Stop Description": st.column_config.TextColumn(required=True),
-                    "Distance 1 (km)": st.column_config.NumberColumn(format="%.4f", min_value=0.0, required=True),
-                    "Distance 2 (km)": st.column_config.NumberColumn(format="%.4f", min_value=0.0, required=True),
-                    "Distance 3 (km)": st.column_config.NumberColumn(format="%.4f", min_value=0.0, required=False)
-                }
-            )
-            
-            col1, col2 = st.columns([1, 5])
-            with col1:
-                if st.button("📊 Calculate", type="primary", key="link_dist_calc_btn"):
-                    # Process calculations
-                    results = []
-                    errors = []
-                    
-                    for idx, row in edited_df.iterrows():
-                        # Validate required fields
-                        if pd.isna(row['From Bus Stop Code']) or pd.isna(row['To Bus Stop Code']):
-                            errors.append(f"Row {idx+1}: Missing stop codes")
-                            continue
-                        
-                        if pd.isna(row['Distance 1 (km)']) or pd.isna(row['Distance 2 (km)']):
-                            errors.append(f"Row {idx+1}: Need at least 2 distance measurements")
-                            continue
-                        
-                        # Collect measurements (filter out NaN/zero)
-                        measurements = []
-                        if pd.notna(row['Distance 1 (km)']) and row['Distance 1 (km)'] > 0:
-                            measurements.append(row['Distance 1 (km)'])
-                        if pd.notna(row['Distance 2 (km)']) and row['Distance 2 (km)'] > 0:
-                            measurements.append(row['Distance 2 (km)'])
-                        if pd.notna(row['Distance 3 (km)']) and row['Distance 3 (km)'] > 0:
-                            measurements.append(row['Distance 3 (km)'])
-                        
-                        if len(measurements) < 2:
-                            errors.append(f"Row {idx+1}: Need at least 2 valid measurements")
-                            continue
-                        
-                        # Calculate average
-                        avg_distance = sum(measurements) / len(measurements)
-                        
-                        # Calculate deviations
-                        deviations = [abs(m - avg_distance) for m in measurements]
-                        max_deviation = max(deviations)
-                        min_deviation = min(deviations)
-                        
-                        # Calculate standard deviation
-                        if len(measurements) > 2:
-                            variance = sum((m - avg_distance) ** 2 for m in measurements) / len(measurements)
-                            std_dev = math.sqrt(variance)
-                        else:
-                            std_dev = max_deviation / 2  # Approximate for 2 measurements
-                        
-                        # Calculate percentage deviation
-                        percent_deviations = [(abs(m - avg_distance) / avg_distance * 100) if avg_distance > 0 else 0 for m in measurements]
-                        max_percent_dev = max(percent_deviations)
-                        
-                        # Determine if deviation is too big
-                        threshold_percent = 5.0
-                        threshold_absolute = 0.05  # 50 meters
-                        is_deviation_too_big = max_percent_dev > threshold_percent or max_deviation > threshold_absolute
-                        
-                        results.append({
-                            'start_code': int(row['From Bus Stop Code']),
-                            'end_code': int(row['To Bus Stop Code']),
-                            'start_name': row['From Bus Stop Description'],
-                            'end_name': row['To Bus Stop Description'],
-                            'measurements': measurements,
-                            'avg_distance': avg_distance,
-                            'deviations': deviations,
-                            'percent_deviations': percent_deviations,
-                            'max_deviation': max_deviation,
-                            'min_deviation': min_deviation,
-                            'max_percent_dev': max_percent_dev,
-                            'std_dev': std_dev,
-                            'is_deviation_too_big': is_deviation_too_big
-                        })
-                    
-                    # Store results in session state
-                    st.session_state.link_dist_calc_df = edited_df
-                    st.session_state.link_dist_calc_results = results
-                    
-                    if errors:
-                        for err in errors:
-                            st.error(err)
-                    
-                    if results:
-                        st.success(f"✅ Calculated {len(results)} link(s)")
-                    
-                    st.rerun()
-            with col2:
-                if st.button("🗑️ Clear Table", type="secondary", key="link_dist_clear_btn"):
-                    st.session_state.link_dist_calc_df = pd.DataFrame({
-                        'From Bus Stop Code': pd.Series(dtype='int64'),
-                        'From Bus Stop Description': pd.Series(dtype='str'),
-                        'To Bus Stop Code': pd.Series(dtype='int64'),
-                        'To Bus Stop Description': pd.Series(dtype='str'),
-                        'Distance 1 (km)': pd.Series(dtype='float64'),
-                        'Distance 2 (km)': pd.Series(dtype='float64'),
-                        'Distance 3 (km)': pd.Series(dtype='float64')
-                    })
-                    if 'link_dist_calc_results' in st.session_state:
-                        del st.session_state.link_dist_calc_results
-                    st.rerun()
-            
-            # Process calculations if results exist
-            if 'link_dist_calc_results' in st.session_state and st.session_state.link_dist_calc_results:
-                st.divider()
-                st.markdown("### 📊 Calculation Results")
-                
-                results = st.session_state.link_dist_calc_results
-                stored_df = st.session_state.link_dist_calc_df
-                
-                for idx, result in enumerate(results):
-                    start_code = result['start_code']
-                    end_code = result['end_code']
-                    
-                    with st.expander(f"🔗 Link {start_code} → {end_code} | Avg: {result['avg_distance']:.4f} km", expanded=True):
-                        # Metrics
-                        col1, col2, col3, col4 = st.columns(4)
-                        col1.metric("Average Distance", f"{result['avg_distance']:.4f} km")
-                        col2.metric("Max Deviation", f"{result['max_deviation']:.4f} km")
-                        col3.metric("Max % Deviation", f"{result['max_percent_dev']:.2f}%")
-                        col4.metric("Status", "⚠️ High Dev" if result['is_deviation_too_big'] else "✅ OK")
-                        
-                        # Measurement details
-                        st.markdown("**Measurement Details:**")
-                        meas_details_df = pd.DataFrame({
-                            'Measurement': [f"#{i+1}" for i in range(len(result['measurements']))],
-                            'Distance (km)': [f"{m:.4f}" for m in result['measurements']],
-                            'Deviation (km)': [f"{d:.4f}" for d in result['deviations']],
-                            'Deviation (%)': [f"{p:.2f}%" for p in result['percent_deviations']]
-                        })
-                        st.dataframe(meas_details_df, width='stretch', hide_index=True)
-                        
-                        # Warning if deviation too big
-                        if result['is_deviation_too_big']:
-                            st.warning(f"⚠️ Large deviation detected! Max: {result['max_deviation']:.4f} km ({result['max_deviation']*1000:.1f} m) or {result['max_percent_dev']:.2f}%")
-                        
-                        st.divider()
-                        
-                        # Action buttons
-                        col1, col2 = st.columns(2)
-                        
-                        with col1:
-                            st.markdown("**Add to Remeasurements:**")
-                            # Get current link info
-                            current_link = get_link_by_codes(start_code, end_code, selected_report_date)
+                            # Detailed before/after for each link
+                            st.divider()
+                            st.caption("**Detailed Changes:**")
                             
-                            if current_link is not None:
-                                rem_description = st.text_input(
-                                    "Brief description of change (optional)",
-                                    key=f"add_rem_desc_{idx}",
-                                    placeholder="e.g. road realignment, new measurement"
-                                )
-                                if st.button(f"➕ Add Remeasurement", key=f"add_remeasure_{idx}", type="primary"):
-                                    # Create remeasurement record
-                                    rem_record = {
-                                        'id': str(uuid.uuid4()),
-                                        'start_code': start_code,
-                                        'end_code': end_code,
-                                        'start_name': result['start_name'],
-                                        'end_name': result['end_name'],
-                                        'current_fare_distance': current_link['FARE_DISTANCE_KM'] if pd.notna(current_link['FARE_DISTANCE_KM']) else None,
-                                        'current_phys_distance': current_link['PHYSICAL_DISTANCE_KM'] if pd.notna(current_link['PHYSICAL_DISTANCE_KM']) else 0.0,
-                                        'new_distance': result['avg_distance'],
-                                        'distance_change': result['avg_distance'] - (current_link['PHYSICAL_DISTANCE_KM'] if pd.notna(current_link['PHYSICAL_DISTANCE_KM']) else 0.0),
-                                        'effective_date': None,  # User can set later
-                                        'report_date': None,
-                                        'description_of_change': (rem_description or '').strip() or None,
-                                        'staged_by': user_id,
-                                        'staged_at': pd.Timestamp.now().isoformat()
-                                    }
+                            for lc in all_link_changes:
+                                with st.expander(f"Link {lc['start_code']} → {lc['end_code']} ({lc['source']})"):
+                                    col_before, col_arrow, col_after = st.columns([5, 1, 5])
                                     
-                                    # Load existing and add new
-                                    existing = load_staged_remeasurements(states=['STAGED'])
-                                    existing.append(rem_record)
+                                    with col_before:
+                                        st.caption("**BEFORE**")
+                                        st.markdown(f"""
+                                        | Field | Value |
+                                        |-------|-------|
+                                        | **Link** | {lc['start_code']} → {lc['end_code']} |
+                                        | **From** | {lc['start_name']} |
+                                        | **To** | {lc['end_name']} |
+                                        | **Physical Dist** | {f"{lc['current_phys']:.2f} km" if lc['current_phys'] is not None and not pd.isna(lc['current_phys']) else 'N/A'} |
+                                        | **Fare Dist** | {f"{lc['current_fare']:.2f} km" if lc['current_fare'] is not None and not pd.isna(lc['current_fare']) else 'N/A'} |
+                                        """)
                                     
-                                    success, err = save_staged_remeasurements(existing)
-                                    if success:
-                                        st.success(f"✅ Added to remeasurements! Go to Link Remeasurement to set effective date.")
-                                        st.rerun()
-                                    else:
-                                        st.error(f"Error: {err}")
-                            else:
-                                st.warning(f"Link {start_code} → {end_code} not found in database. Cannot add to remeasurements.")
+                                    with col_arrow:
+                                        st.markdown("<br><br><br>", unsafe_allow_html=True)
+                                        st.markdown("### →")
+                                    
+                                    with col_after:
+                                        st.caption("**AFTER**")
+                                        
+                                        phys_changed = lc['current_phys'] != lc['new_phys'] if lc['current_phys'] is not None and not pd.isna(lc['current_phys']) else True
+                                        fare_changed = lc['current_fare'] != lc['new_fare'] if lc['current_fare'] is not None and not pd.isna(lc['current_fare']) else (lc['new_fare'] is not None)
+                                        
+                                        st.markdown(f"""
+                                        | Field | Value | Changed |
+                                        |-------|-------|---------|
+                                        | **Link** | {lc['start_code']} → {lc['end_code']} | |
+                                        | **From** | {lc['start_name']} | |
+                                        | **To** | {lc['end_name']} | |
+                                        | **Physical Dist** | {lc['new_phys']:.2f} km | {'🔄' if phys_changed else ''} |
+                                        | **Fare Dist** | {f"{lc['new_fare']:.2f} km" if lc['new_fare'] is not None and not pd.isna(lc['new_fare']) else 'N/A'} | {'🔄' if fare_changed else ''} |
+                                        | **Description** | {lc['description']} | 🆕 |
+                                        """)
+                                    
+                                    st.caption(f"**Source:** {lc['source']} {lc['source_detail']} | **Effective:** {lc['effective_date']} | **Description:** {lc['description']}")
+        
+                    # -----------------------------------------------------------------
+                    # SVC VAR PREVIEW
+                    # -----------------------------------------------------------------
+                    with preview_service_var:
+                        st.subheader("Service Variations")
                         
-                        with col2:
-                            st.markdown("**Add to Service Variation:**")
-                            # Get pending service variations
-                            pending_variations = load_staged_service_variations(states=['STAGED'])
-                            # Filter to only drafts (direction != 0)
-                            drafts = [v for v in pending_variations if v['direction'] != 0]
+                        next_report_date = get_next_report_date(selected_report_date + timedelta(days=1))
+                        st.caption(f"Including changes effective: {selected_report_date} → {next_report_date}")
+                        
+                        # eligible_service_vars, pending_service_vars = get_staged_service_variations_for_report(selected_report_date, next_report_date)
+                        
+                        # # Separate complete and incomplete
+                        # complete_vars = []
+                        # incomplete_vars = []
+                        
+                        if not eligible_service_vars:
+                            st.info(f"No service variations with effective dates between {selected_report_date} and {next_report_date}.")
+                        else:
+                            # complete_vars and incomplete_vars already computed above for summary table
+                            # Show incomplete
+                            if incomplete_vars:
+                                st.warning(f"⚠️ {len(incomplete_vars)} variation(s) incomplete - cannot commit:")
+                                for var, missing in incomplete_vars:
+                                    with st.expander(f"Service {var['service_num']} Dir {var['direction']}"):
+                                        st.error("Missing:")
+                                        for m in missing:
+                                            st.write(f"- {m}")
+                                st.info("💡 Go to Network Editor → Service Variation to complete the data.")
                             
-                            if drafts:
-                                var_options = {}
-                                for var in drafts:
-                                    date_str = var['effective_date'].strftime('%d-%b-%Y') if var['effective_date'] else "No Date"
-                                    label = f"Svc {var['service_num']} Dir {var['direction']} ({date_str})"
-                                    var_options[label] = var
+                            # Show complete
+                            if complete_vars:
+                                st.success(f"✅ {len(complete_vars)} variation(s) ready to commit:")
                                 
-                                selected_var_label = st.selectbox(
-                                    "Select Variation",
-                                    options=list(var_options.keys()),
-                                    key=f"select_var_{idx}"
-                                )
-                                
-                                if st.button(f"➕ Add to Variation", key=f"add_var_{idx}", type="primary"):
-                                    selected_var = var_options[selected_var_label]
-                                    
-                                    # Update the service variation's new_links
-                                    route_data = selected_var['route_data'].copy()
+                                for var in complete_vars:
+                                    route_data = var.get('route_data', {})
+                                    processed_route = route_data.get('processed_route', [])
+                                    new_stops = route_data.get('new_stops', [])
                                     new_links = route_data.get('new_links', [])
                                     
-                                    # Check if link already exists
-                                    if not any(l['start_code'] == start_code and l['end_code'] == end_code for l in new_links):
-                                        new_links.append({
-                                            'start_code': start_code,
-                                            'end_code': end_code,
-                                            'distance': round(result['avg_distance'], 2)
-                                        })
+                                    with st.expander(f"Service {var['service_num']} Dir {var['direction']} (Effective: {var['effective_date']})"):
+                                        col1, col2 = st.columns(2)
                                         
-                                        route_data['new_links'] = new_links
+                                        with col1:
+                                            st.markdown(f"""
+                                            **Stops:** {len(processed_route)}  
+                                            **New Stops:** {len(new_stops)}  
+                                            **New Links:** {len(new_links)}
+                                            """)
                                         
-                                        updated_var = {
-                                            'id': selected_var['id'],
-                                            'effective_date': selected_var['effective_date'],
-                                            'report_date': selected_var['report_date'],
-                                            'route_data': route_data
-                                        }
+                                        with col2:
+                                            st.markdown(f"""
+                                            **Effective:** {var['effective_date']}  
+                                            **Report:** {var['report_date']}
+                                            """)
                                         
-                                        success, err = update_staged_service_variation(updated_var)
-                                        if success:
-                                            st.success(f"✅ Added to service variation!")
-                                            st.rerun()
-                                        else:
-                                            st.error(f"Error: {err}")
-                                    else:
-                                        st.warning("Link already exists in this variation.")
-                            else:
-                                st.info("No pending service variations (drafts) found. Create one in Service Variation first.")
-                
-                # Clear results button
-                if st.button("🗑️ Clear Results", key="clear_results_btn"):
-                    if 'link_dist_calc_results' in st.session_state:
-                        del st.session_state.link_dist_calc_results
-                    st.rerun()
+                                        # Show route
+                                        route_df = pd.DataFrame([{
+                                            'Seq': r['sequence'],
+                                            'Stop': r['stop_code'],
+                                            'Name': r['stop_name'],
+                                            'New': '🆕' if r.get('is_new_stop') else ''
+                                        } for r in processed_route])
+                                status = '✅' if is_complete else '⚠️'
+                                st.text(f"• {status} Service {var['service_num']} Dir {var['direction']} - {var['effective_date'] or 'Date not set'}")
         
-        # -----------------------------------------------------------------
-        # QUICK LOOKUP TAB
-        # -----------------------------------------------------------------
-        with tab_lookup:
-            st.subheader("🔍 Quick Lookup")
-            
-            st.markdown("Quickly look up entity details by code/number.")
-            
-            lookup_type = st.radio(
-                "Lookup Type",
-                ["Stop", "Link", "Service"],
-                horizontal=True,
-                key="editor_lookup_type"
-            )
-            
-            if lookup_type == "Stop":
-                lookup_code = st.text_input("Stop Code", placeholder="e.g., 51031", key="editor_lookup_stop_code")
-                
-                if st.button("🔍 Lookup", key="editor_lookup_stop_btn"):
-                    if lookup_code:
-                        try:
-                            stop_code = int(lookup_code)
-                            stop = get_stop_by_code(stop_code, selected_report_date)
-                            
-                            if stop is not None:
-                                st.success(f"✅ Found Stop {stop_code}")
-                                
-                                col1, col2 = st.columns(2)
-                                with col1:
-                                    st.markdown(f"""
-                                    **Name:** {stop['BUS_STOP_NAME']}  
-                                    **Road:** {stop['ROAD_NAME']}  
-                                    **Marker ID:** {stop['MARKER_ID'] or '-'}
-                                    """)
-                                with col2:
-                                    st.markdown(f"""
-                                    **Latitude:** {stop['LATITUDE']:.6f}  
-                                    **Longitude:** {stop['LONGITUDE']:.6f}  
-                                    **Has PIDS:** {'✅' if stop['HAS_PIDS'] else '❌'}
-                                    """)
-                                
-                                st.code(f"{stop['LATITUDE']:.6f}, {stop['LONGITUDE']:.6f}")
-                            else:
-                                st.error(f"Stop {stop_code} not found")
-                        except ValueError:
-                            st.error("Invalid stop code")
-            
-            elif lookup_type == "Link":
-                col1, col2 = st.columns(2)
-                with col1:
-                    lookup_start = st.text_input("Start Stop", placeholder="e.g., 51031", key="editor_lookup_link_start")
-                with col2:
-                    lookup_end = st.text_input("End Stop", placeholder="e.g., 51039", key="editor_lookup_link_end")
-                
-                if st.button("🔍 Lookup", key="editor_lookup_link_btn"):
-                    if lookup_start and lookup_end:
-                        try:
-                            start_code = int(lookup_start)
-                            end_code = int(lookup_end)
-                            link = get_link_by_codes(start_code, end_code, selected_report_date)
-                            
-                            if link is not None:
-                                st.success(f"✅ Found Link {start_code} → {end_code}")
-                                
-                                col1, col2 = st.columns(2)
-                                col1.metric("Physical Distance", f"{link['PHYSICAL_DISTANCE_KM']:.2f} km" if pd.notna(link['PHYSICAL_DISTANCE_KM']) else '-')
-                                col2.metric("Fare Distance", f"{link['FARE_DISTANCE_KM']:.2f} km" if pd.notna(link['FARE_DISTANCE_KM']) else '-')
-                            else:
-                                st.error(f"Link {start_code} → {end_code} not found")
-                        except ValueError:
-                            st.error("Invalid stop codes")
-            
-            elif lookup_type == "Service":
-                col1, col2 = st.columns(2)
-                with col1:
-                    lookup_svc = st.text_input("Service Number", placeholder="e.g., 54", key="editor_lookup_svc_num")
-                with col2:
-                    lookup_dir = st.selectbox("Direction", options=[1, 2], key="editor_lookup_svc_dir")
-                
-                if st.button("🔍 Lookup", key="editor_lookup_svc_btn"):
-                    if lookup_svc:
-                        svc = get_service_by_number_direction(lookup_svc, lookup_dir, selected_report_date)
-                        
-                        if svc is not None and not svc.empty:
-                            svc_row = svc.iloc[0]
-                            st.success(f"✅ Found Service {lookup_svc} Dir {lookup_dir}")
-                            
-                            col1, col2 = st.columns(2)
-                            with col1:
-                                st.markdown(f"""
-                                **Service ID:** {svc_row['SERVICE_INTERNAL_ID']}  
-                                **Operator:** {format_operator(svc_row['OPERATOR_ID'])}  
-                                **Variant:** {svc_row['VARIANT']}
-                                """)
-                            with col2:
-                                st.markdown(f"""
-                                **Active:** {'✅' if svc_row['IS_SERVICE_ACTIVE'] else '❌'}  
-                                **Effective:** {svc_row['EFFECTIVE_DATE']}
-                                """)
-                            
-                            # Show route summary
-                            route = get_service_route(svc_row['SERVICE_INTERNAL_ID'], selected_report_date)
-                            if not route.empty:
-                                st.caption(f"**Route:** {len(route)} stops | {route.iloc[0]['BUS_STOP_NAME']} → {route.iloc[-1]['BUS_STOP_NAME']}")
-                        else:
-                            st.error(f"Service {lookup_svc} Dir {lookup_dir} not found")
-
-        # -----------------------------------------------------------------
-        # COORDINATE MAP TAB
-        # -----------------------------------------------------------------
-        with tab_coord_map:
-            st.subheader("Coordinate Map (Relocations & Stop Location Updates)")
-            editor_staged_rel = [r for r in load_staged_relocations(selected_report_date, states=states_to_show) if r.get('state') == 'STAGED']
-            editor_staged_loc = [u for u in load_staged_stop_location_updates(states=states_to_show) if u.get('state') == 'STAGED']
-            editor_map_items = build_editor_combined_map_items(editor_staged_rel, editor_staged_loc)
-            if editor_map_items:
-                ed_missing = sum(1 for item in editor_map_items if not item['has_coords'])
-                ed_complete = len(editor_map_items) - ed_missing
-                col1, col2, col3 = st.columns([1, 1, 2])
-                col1.metric("Missing Coords", ed_missing)
-                col2.metric("Complete", ed_complete)
-                with col3:
-                    editor_html = generate_map_html(editor_map_items, title="Relocations & Stop Location Updates - Coordinate Picker")
-                    st.download_button(
-                        label="Download Map (HTML)",
-                        data=editor_html,
-                        file_name="relocation_and_location_updates_map.html",
-                        mime="text/html",
-                        key="editor_tools_map_dl"
-                    )
-                st.caption("Download the map, open in your browser, click to pick coordinates, then paste back into Relocation or Stop Location Update.")
-            else:
-                st.info("No staged relocations or stop location updates to display. Add some in Relocation or Stop Location Update first.")
-
-elif app_mode == "Commit Changes":
-    st.title("📤 Commit Changes")
-    
-    previous_report_date = get_previous_report_date_from_db(selected_report_date)
-    
-    if previous_report_date:
-        # Convert to date object if it's a string
-        if isinstance(previous_report_date, str):
-            previous_report_date = pd.to_datetime(previous_report_date).date()
-        elif not isinstance(previous_report_date, date):
-            previous_report_date = pd.to_datetime(previous_report_date).date()
-        
-        st.markdown(f"""
-        **Report Date:** {selected_report_date.strftime("%d %b %Y")}  
-        **Previous Report:** {previous_report_date.strftime("%d %b %Y")}  
-        **Including changes effective:** {previous_report_date.strftime("%d %b")} → {selected_report_date.strftime("%d %b %Y")}
-        """)
-    else:
-        st.markdown(f"""
-        **Report Date:** {selected_report_date.strftime("%d %b %Y")}  
-        **Previous Report:** None (first report)  
-        **Including changes effective:** All up to {selected_report_date.strftime("%d %b %Y")}
-        """)
-        previous_report_date = date(1900, 1, 1)  # Include all changes
-    
-    st.divider()
-    
-    # Get eligible and pending changes
-    next_report_date = get_next_report_date(selected_report_date + timedelta(days=1))
-    
-    eligible_relocations, pending_relocations = get_staged_relocations_for_report(selected_report_date, previous_report_date)
-    eligible_remeasurements, pending_remeasurements = get_staged_remeasurements_for_report(selected_report_date, previous_report_date)
-    eligible_service_vars, pending_service_vars = get_staged_service_variations_for_report(selected_report_date, next_report_date)
-    eligible_loc_updates, pending_loc_updates = get_staged_stop_location_updates_for_report(selected_report_date, next_report_date)
-    
-    # Summary metrics
-    col1, col2, col3, col4, col5 = st.columns(5)
-    col1.metric("Relocations", len(eligible_relocations), f"{len(pending_relocations)} pending")
-    col2.metric("Remeasurements", len(eligible_remeasurements), f"{len(pending_remeasurements)} pending")
-    col3.metric("Service Variations", len(eligible_service_vars), f"{len(pending_service_vars)} pending")
-    col4.metric("Location Updates", len(eligible_loc_updates), f"{len(pending_loc_updates)} pending")
-    
-    total_eligible = len(eligible_relocations) + len(eligible_remeasurements) + len(eligible_service_vars) + len(eligible_loc_updates)
-    col5.metric("Total for Report", total_eligible)
-    
-    st.divider()
-    
-    # Tabs for each change type
-    tab_relocations, tab_remeasurements, tab_service_var, tab_loc_updates, tab_summary = st.tabs([
-        f"🚏 Relocations ({len(eligible_relocations)})",
-        f"🔗 Remeasurements ({len(eligible_remeasurements)})",
-        f"🚌 Service Variations ({len(eligible_service_vars)})",
-        f"📍 Location Updates ({len(eligible_loc_updates)})",
-        "📋 Summary"
-    ])
-    
-    # =========================================================================
-    # RELOCATIONS TAB
-    # =========================================================================
-    with tab_relocations:
-        warning_days = int(st.session_state.get("relocation_end_warning_days", RELOCATION_END_WARNING_DEFAULT_DAYS))
-        _render_commit_relocations(eligible_relocations, pending_relocations, previous_report_date, selected_report_date, warning_days)
-    
-    # =========================================================================
-    # REMEASUREMENTS TAB
-    # =========================================================================
-    with tab_remeasurements:
-        _render_commit_remeasurements(eligible_remeasurements, pending_remeasurements, previous_report_date, selected_report_date)
-    
-    # =========================================================================
-    # SERVICE VARIATIONS TAB
-    # =========================================================================
-    with tab_service_var:
-        _render_commit_service_variations(eligible_service_vars, pending_service_vars, selected_report_date, next_report_date)
-
-    # =========================================================================
-    # LOCATION UPDATE TAB
-    # =========================================================================
-    with tab_loc_updates:
-        _render_commit_location_updates(eligible_loc_updates, pending_loc_updates, selected_report_date, next_report_date)
-
-    # =========================================================================
-    # SUMMARY & PREVIEW TAB
-    # =========================================================================
-    with tab_summary:
-        st.subheader("Commit Summary & Preview")
-        
-        # Get complete items only
-        complete_relocations = [r for r in eligible_relocations if check_relocation_complete(r)[0]]
-        complete_remeasurements = eligible_remeasurements
-        
-        # Service variations: split eligible into complete vs incomplete
-        complete_vars = []
-        incomplete_vars = []
-        for var in eligible_service_vars:
-            is_complete, missing, _ = check_service_variation_complete(var)
-            if is_complete:
-                complete_vars.append(var)
-            else:
-                incomplete_vars.append((var, missing))
-        
-        incomplete_count = len(eligible_relocations) - len(complete_relocations)
-        incomplete_sv_count = len(incomplete_vars)
-        
-        st.markdown(f"""
-        **Report Date:** {selected_report_date.strftime("%d %b %Y")}
-        
-        | Change Type | Ready | Incomplete | Pending |
-        |-------------|-------|------------|---------|
-        | Relocations | {len(complete_relocations)} | {incomplete_count} | {len(pending_relocations)} |
-        | Remeasurements | {len(complete_remeasurements)} | 0 | {len(pending_remeasurements)} |
-        | Service Variations | {len(complete_vars)} | {incomplete_sv_count} | {len(pending_service_vars)} |
-        """)
-        
-        total_ready = len(complete_relocations) + len(complete_remeasurements) + len(complete_vars)
-        total_links = sum(len(r['link_changes']) for r in complete_relocations)
-        
-        st.divider()
-        
-        if total_ready == 0:
-            st.warning("No changes ready to commit for this report date.")
-        else:
-            # =====================================================================
-            # PREVIEW SECTION
-            # =====================================================================
-            st.subheader("👁️ Preview Changes")
-            st.caption("This shows how the data will appear in Network Explorer after commit.")
-            
-            preview_tab_stops, preview_tab_links, preview_service_var = st.tabs(["🚏 Stop Changes", "🔗 Link Changes", "📊 Service Variation"])
-            
-            # -----------------------------------------------------------------
-            # STOPS PREVIEW
-            # -----------------------------------------------------------------
-            with preview_tab_stops:
-                if not complete_relocations:
-                    st.info("No stop changes to preview.")
-                else:
-                    for rel in complete_relocations:
-                        st.markdown(f"##### Stop {rel['stop_code']}")
-                        
-                        col_before, col_arrow, col_after = st.columns([5, 1, 5])
-                        
-                        with col_before:
-                            st.caption("**BEFORE**")
-                            current = rel['current_stop']
-                            before_df = pd.DataFrame([{
-                                'Field': field,
-                                'Value': value
-                            } for field, value in [
-                                ('Stop Code', current.get('BUS_STOP_CODE')),
-                                ('Name', current.get('BUS_STOP_NAME')),
-                                ('Road', current.get('ROAD_NAME')),
-                                ('Latitude', f"{current.get('LATITUDE'):.6f}" if pd.notna(current.get('LATITUDE')) else 'N/A'),
-                                ('Longitude', f"{current.get('LONGITUDE'):.6f}" if pd.notna(current.get('LONGITUDE')) else 'N/A'),
-                                ('Has PIDS', '✅' if current.get('HAS_PIDS') else '❌'),
-                                ('Has Light', '✅' if current.get('HAS_INDICATOR_LIGHT') else '❌'),
-                            ]])
-                            before_df['Value'] = before_df['Value'].astype('string')
-                            st.dataframe(before_df, width='stretch', hide_index=True)
-                        
-                        with col_arrow:
-                            st.markdown("<br><br><br>", unsafe_allow_html=True)
-                            st.markdown("### →")
-                        
-                        with col_after:
-                            st.caption("**AFTER**")
-                            after_data = preview_stop_after_relocation(rel)
-                            
-                            # Highlight changes
-                            name_changed = current.get('BUS_STOP_NAME') != rel['stop_name']
-                            road_changed = current.get('ROAD_NAME') != rel['road_name']
-                            lat_changed = current.get('LATITUDE') != rel['new_latitude']
-                            lon_changed = current.get('LONGITUDE') != rel['new_longitude']
-                            
-                            description = format_relocation_description(rel['stop_code'], rel['road_name'], rel['status'])
-                            
-                            after_df = pd.DataFrame([{
-                                'Field': field,
-                                'Value': value,
-                                'Changed': changed
-                            } for field, value, changed in [
-                                ('Stop Code', rel['stop_code'], ''),
-                                ('Name', rel['stop_name'], '🔄' if name_changed else ''),
-                                ('Road', rel['road_name'], '🔄' if road_changed else ''),
-                                ('Latitude', f"{rel['new_latitude']:.6f}" if rel['new_latitude'] is not None else 'N/A', '🔄' if lat_changed else ''),
-                                ('Longitude', f"{rel['new_longitude']:.6f}" if rel['new_longitude'] is not None else 'N/A', '🔄' if lon_changed else ''),
-                                ('Has PIDS', '✅' if current.get('HAS_PIDS') else '❌', ''),
-                                ('Has Light', '✅' if current.get('HAS_INDICATOR_LIGHT') else '❌', ''),
-                                ('Description', description, '🔄'),
-                            ]])
-                            after_df['Value'] = after_df['Value'].astype('string')
-                            st.dataframe(after_df, width='stretch', hide_index=True)
-                        
-                        st.caption(f"**Effective:** {rel['implementation_date']} | **Status:** {rel['status']} | **Movement:** {format_movement(rel['downstream_m'], rel['lateral_m'])}")
-                        st.divider()
-            
-            # -----------------------------------------------------------------
-            # LINKS PREVIEW
-            # -----------------------------------------------------------------
-            with preview_tab_links:
-                # Collect all link changes
-                all_link_changes = []
-                
-                # From relocations
-                for rel in complete_relocations:
-                    for lc in rel['link_changes']:
-                        current_link = get_current_link_info(int(lc['start_stop']), int(lc['end_stop']), selected_report_date)
-                        all_link_changes.append({
-                            'source': 'Relocation',
-                            'source_detail': f"Stop {rel['stop_code']}",
-                            'start_code': int(lc['start_stop']),
-                            'end_code': int(lc['end_stop']),
-                            'start_name': current_link['START_STOP_NAME'] if current_link else '',
-                            'end_name': current_link['END_STOP_NAME'] if current_link else '',
-                            'current_fare': lc['current_fare_dist'],
-                            'current_phys': lc['current_phys_dist'],
-                            'new_fare': lc['new_fare_dist'],
-                            'new_phys': lc['new_phys_dist'],
-                            'effective_date': rel['implementation_date'],
-                            'description': format_relocation_description(rel['stop_code'], rel['road_name'], rel['status'])
-                        })
-                
-                # From remeasurements
-                for r in complete_remeasurements:
-                    current_fare = r.get('current_fare_distance')
-                    if current_fare is None or pd.isna(current_fare):
-                        new_fare = None
-                    else:
-                        new_fare = current_fare  # Fare distance unchanged for remeasurement
-                    
-                    all_link_changes.append({
-                        'source': 'Remeasurement',
-                        'source_detail': '',
-                        'start_code': r['start_code'],
-                        'end_code': r['end_code'],
-                        'start_name': r['start_name'],
-                        'end_name': r['end_name'],
-                        'current_fare': r['current_fare_distance'],
-                        'current_phys': r['current_phys_distance'],
-                        'new_fare': r['new_distance'],  # For remeasurement, fare = phys
-                        'new_phys': r['new_distance'],
-                        'effective_date': r['effective_date'],
-                        'description': 'Remeasurement of link'
-                    })
-                
-                if not all_link_changes:
-                    st.info("No link changes to preview.")
-                else:
-                    st.caption(f"**{len(all_link_changes)} link(s)** will be updated")
-                    
-                    # Summary table
-                    preview_df = pd.DataFrame([{
-                        'Link': f"{lc['start_code']} → {lc['end_code']}",
-                        'From': lc['start_name'],
-                        'To': lc['end_name'],
-                        'Current Phys': f"{lc['current_phys']:.2f} km" if lc['current_phys'] is not None and not pd.isna(lc['current_phys']) else 'N/A',
-                        'New Phys': f"{lc['new_phys']:.2f} km",
-                        'Change': f"{(lc['new_phys'] - lc['current_phys']):+.2f} km" if lc['current_phys'] is not None and not pd.isna(lc['current_phys']) else 'N/A',
-                        'Fare': f"{lc['new_fare']:.2f} km" if lc['new_fare'] is not None and not pd.isna(lc['new_fare']) else 'N/A',
-                        'Description': lc['description'],
-                        'Effective': lc['effective_date']
-                    } for lc in all_link_changes])
-                    
-                    st.dataframe(
-                        preview_df,
-                        width='stretch',
-                        hide_index=True,
-                        column_config={
-                            "Effective": st.column_config.DateColumn(),
-                            "Description": st.column_config.TextColumn(width="large")
-                        }
-                    )
-                    
-                    # Detailed before/after for each link
+                    # =====================================================================
+                    # MAP SECTION
+                    # =====================================================================
                     st.divider()
-                    st.caption("**Detailed Changes:**")
+                    st.subheader("🗺️ Coordinate Map")
                     
-                    for lc in all_link_changes:
-                        with st.expander(f"Link {lc['start_code']} → {lc['end_code']} ({lc['source']})"):
-                            col_before, col_arrow, col_after = st.columns([5, 1, 5])
-                            
-                            with col_before:
-                                st.caption("**BEFORE**")
-                                st.markdown(f"""
-                                | Field | Value |
-                                |-------|-------|
-                                | **Link** | {lc['start_code']} → {lc['end_code']} |
-                                | **From** | {lc['start_name']} |
-                                | **To** | {lc['end_name']} |
-                                | **Physical Dist** | {f"{lc['current_phys']:.2f} km" if lc['current_phys'] is not None and not pd.isna(lc['current_phys']) else 'N/A'} |
-                                | **Fare Dist** | {f"{lc['current_fare']:.2f} km" if lc['current_fare'] is not None and not pd.isna(lc['current_fare']) else 'N/A'} |
-                                """)
-                            
-                            with col_arrow:
-                                st.markdown("<br><br><br>", unsafe_allow_html=True)
-                                st.markdown("### →")
-                            
-                            with col_after:
-                                st.caption("**AFTER**")
-                                
-                                phys_changed = lc['current_phys'] != lc['new_phys'] if lc['current_phys'] is not None and not pd.isna(lc['current_phys']) else True
-                                fare_changed = lc['current_fare'] != lc['new_fare'] if lc['current_fare'] is not None and not pd.isna(lc['current_fare']) else (lc['new_fare'] is not None)
-                                
-                                st.markdown(f"""
-                                | Field | Value | Changed |
-                                |-------|-------|---------|
-                                | **Link** | {lc['start_code']} → {lc['end_code']} | |
-                                | **From** | {lc['start_name']} | |
-                                | **To** | {lc['end_name']} | |
-                                | **Physical Dist** | {lc['new_phys']:.2f} km | {'🔄' if phys_changed else ''} |
-                                | **Fare Dist** | {f"{lc['new_fare']:.2f} km" if lc['new_fare'] is not None and not pd.isna(lc['new_fare']) else 'N/A'} | {'🔄' if fare_changed else ''} |
-                                | **Description** | {lc['description']} | 🆕 |
-                                """)
-                            
-                            st.caption(f"**Source:** {lc['source']} {lc['source_detail']} | **Effective:** {lc['effective_date']} | **Description:** {lc['description']}")
-
-            # -----------------------------------------------------------------
-            # SVC VAR PREVIEW
-            # -----------------------------------------------------------------
-            with preview_service_var:
-                st.subheader("Service Variations")
-                
-                next_report_date = get_next_report_date(selected_report_date + timedelta(days=1))
-                st.caption(f"Including changes effective: {selected_report_date} → {next_report_date}")
-                
-                # eligible_service_vars, pending_service_vars = get_staged_service_variations_for_report(selected_report_date, next_report_date)
-                
-                # # Separate complete and incomplete
-                # complete_vars = []
-                # incomplete_vars = []
-                
-                if not eligible_service_vars:
-                    st.info(f"No service variations with effective dates between {selected_report_date} and {next_report_date}.")
-                else:
-                    # complete_vars and incomplete_vars already computed above for summary table
-                    # Show incomplete
-                    if incomplete_vars:
-                        st.warning(f"⚠️ {len(incomplete_vars)} variation(s) incomplete - cannot commit:")
-                        for var, missing in incomplete_vars:
-                            with st.expander(f"Service {var['service_num']} Dir {var['direction']}"):
-                                st.error("Missing:")
-                                for m in missing:
-                                    st.write(f"- {m}")
-                        st.info("💡 Go to Network Editor → Service Variation to complete the data.")
+                    # Build combined map items
+                    all_map_items = []
                     
-                    # Show complete
-                    if complete_vars:
-                        st.success(f"✅ {len(complete_vars)} variation(s) ready to commit:")
-                        
-                        for var in complete_vars:
-                            route_data = var.get('route_data', {})
-                            processed_route = route_data.get('processed_route', [])
-                            new_stops = route_data.get('new_stops', [])
-                            new_links = route_data.get('new_links', [])
-                            
-                            with st.expander(f"Service {var['service_num']} Dir {var['direction']} (Effective: {var['effective_date']})"):
-                                col1, col2 = st.columns(2)
-                                
-                                with col1:
-                                    st.markdown(f"""
-                                    **Stops:** {len(processed_route)}  
-                                    **New Stops:** {len(new_stops)}  
-                                    **New Links:** {len(new_links)}
-                                    """)
-                                
-                                with col2:
-                                    st.markdown(f"""
-                                    **Effective:** {var['effective_date']}  
-                                    **Report:** {var['report_date']}
-                                    """)
-                                
-                                # Show route
-                                route_df = pd.DataFrame([{
-                                    'Seq': r['sequence'],
-                                    'Stop': r['stop_code'],
-                                    'Name': r['stop_name'],
-                                    'New': '🆕' if r.get('is_new_stop') else ''
-                                } for r in processed_route])
-                        status = '✅' if is_complete else '⚠️'
-                        st.text(f"• {status} Service {var['service_num']} Dir {var['direction']} - {var['effective_date'] or 'Date not set'}")
-
-            # =====================================================================
-            # MAP SECTION
-            # =====================================================================
-            st.divider()
-            st.subheader("🗺️ Coordinate Map")
-            
-            # Build combined map items
-            all_map_items = []
-            
-            # Add relocations
-            for rel in complete_relocations:
-                all_map_items.extend(build_map_items_from_relocations([rel]))
-            
-            # Add incomplete relocations too (for reference)
-            incomplete_rel = [r for r in eligible_relocations if not check_relocation_complete(r)[0]]
-            all_map_items.extend(build_map_items_from_relocations(incomplete_rel))
-            
-            # Add service variation new stops
-            for var in complete_vars:
-                all_map_items.extend(build_map_items_from_service_variation(var))
-            
-            for var, _ in incomplete_vars:
-                all_map_items.extend(build_map_items_from_service_variation(var))
-            
-            if all_map_items:
-                missing_count = sum(1 for item in all_map_items if not item['has_coords'])
-                
-                col1, col2, col3 = st.columns([1, 1, 2])
-                col1.metric("Total Stops", len(all_map_items))
-                col2.metric("Missing Coords", missing_count)
-                
-                with col3:
-                    html_content = generate_map_html(
-                        all_map_items,
-                        title=f"Network Changes - Report {selected_report_date}"
-                    )
-                    
-                    st.download_button(
-                        label="📥 Download Combined Map (HTML)",
-                        data=html_content,
-                        file_name=f"network_changes_map_{selected_report_date}.html",
-                        mime="text/html",
-                        help="Download and open in browser to view all changes"
-                    )
-            else:
-                st.info("No stops to display on map.")
-            
-            # =====================================================================
-            # COMMIT SECTION
-            # =====================================================================
-            st.divider()
-            st.subheader("✅ Commit")
-            
-            st.success(f"**Ready to commit:** {total_ready} change(s)")
-            st.info(f"""
-            **Records to be created:**
-            - {len(complete_relocations)} stop record(s)
-            - {total_links} link record(s) from relocations
-            - {len(complete_remeasurements)} link record(s) from remeasurements
-            - {len(complete_vars)} service variation(s)
-            - **Total:** {len(complete_relocations) + total_links + len(complete_remeasurements) + len(complete_vars)} change(s)
-            """)
-            
-            # Check for warnings
-            has_warnings = any(
-                any(len(lc['warnings']) > 0 for lc in r['link_changes']) 
-                for r in complete_relocations
-            )
-            has_warnings = has_warnings or any(len(r['warnings']) > 0 for r in complete_remeasurements)
-            
-            if has_warnings:
-                st.warning(
-                    "Some relocations and remeasurements have warnings (large distance changes, "
-                    "missing coordinates or missing end dates). Review the warning text in the "
-                    "tabs above before committing."
-                )
-                confirm = st.checkbox("I have reviewed the warnings and want to proceed")
-            else:
-                confirm = True
-            
-            if incomplete_count > 0:
-                st.warning(f"⚠️ {incomplete_count} relocation(s) are incomplete and will NOT be committed.")
-            if incomplete_sv_count > 0:
-                st.warning(f"⚠️ {incomplete_sv_count} service variation(s) are incomplete and will NOT be committed.")
-            
-            st.divider()
-            
-            if confirm and total_ready > 0:
-                if st.button("🚀 Commit All Changes", type="primary"):
-                    progress = st.progress(0)
-                    status = st.empty()
-                    
-                    total_ops = (
-                        sum(1 + len(r['link_changes']) for r in complete_relocations) +
-                        len(complete_remeasurements) +
-                        len(complete_vars)
-                    )
-                    done = 0
-                    errors = []
-                    
-                    # Commit relocations
+                    # Add relocations
                     for rel in complete_relocations:
-                        status.text(f"Committing stop {rel['stop_code']}...")
-                        
-                        curr_ver = get_max_version_bus_stop(rel['stop_code'])
-                        new_ver = curr_ver + 1
-                        
-                        current = rel['current_stop']
-                        has_pids = current.get('HAS_PIDS')
-                        has_light = current.get('HAS_INDICATOR_LIGHT')
-                        has_pids_sql = 'TRUE' if has_pids else 'FALSE' if has_pids is not None and not pd.isna(has_pids) else 'NULL'
-                        has_light_sql = 'TRUE' if has_light else 'FALSE' if has_light is not None and not pd.isna(has_light) else 'NULL'
-                        
-                        stop_sql = f"""
-                        INSERT INTO {SCHEMA_PATH}.BUS_STOPS_HISTORY (
-                            BUS_STOP_CODE, EFFECTIVE_DATE, REPORT_DATE, VERSION_NUM,
-                            MARKER_ID, BUS_STOP_NAME, ROAD_NAME, LATITUDE, LONGITUDE,
-                            HAS_PIDS, HAS_INDICATOR_LIGHT, DESCRIPTION_OF_CHANGE, UPDATED_BY, UPDATED_TIMESTAMP
-                        ) VALUES (
-                            {rel['stop_code']}, '{rel['implementation_date']}', '{selected_report_date}', {new_ver},
-                            {current['MARKER_ID'] if pd.notna(current.get('MARKER_ID')) else 'NULL'},
-                            '{safe_string(rel['stop_name'])}', '{safe_string(rel['road_name'])}',
-                            {rel['new_latitude']}, {rel['new_longitude']},
-                            {has_pids_sql}, {has_light_sql},
-                            '{safe_string(format_relocation_description(rel['stop_code'], rel['road_name'], rel['status']))}',
-                            '{user_id}', CURRENT_TIMESTAMP()
-                        )
-                        """
-                        success, err = execute_sql(stop_sql)
-                        if not success:
-                            errors.append(f"Stop {rel['stop_code']}: {err}")
-                        done += 1
-                        progress.progress(done / total_ops)
-                        
-                        # Insert link changes
-                        for lc in rel['link_changes']:
-                            status.text(f"Committing link {int(lc['start_stop'])} → {int(lc['end_stop'])}...")
-                            
-                            curr_link_ver = get_max_version_link(int(lc['start_stop']), int(lc['end_stop']))
-                            
-                            fare_dist_sql = f"{lc['new_fare_dist']:.2f}" if lc['new_fare_dist'] is not None else "NULL"
-                            
-                            link_sql = f"""
-                            INSERT INTO {SCHEMA_PATH}.BUS_STOP_LINKS_HISTORY (
-                                START_BUS_STOP_CODE, END_BUS_STOP_CODE, EFFECTIVE_DATE, REPORT_DATE, VERSION_NUM,
-                                FARE_DISTANCE_KM, PHYSICAL_DISTANCE_KM, DESCRIPTION_OF_CHANGE, UPDATED_BY, UPDATED_TIMESTAMP
-                            ) VALUES (
-                                {int(lc['start_stop'])}, {int(lc['end_stop'])}, '{rel['implementation_date']}', '{selected_report_date}', {(curr_link_ver or 0) + 1},
-                                {fare_dist_sql}, {lc['new_phys_dist']:.2f},
-                                '{safe_string(format_relocation_description(rel['stop_code'], rel['road_name'], rel['status']))}',
-                                '{user_id}', CURRENT_TIMESTAMP()
-                            )
-                            """
-                            success, err = execute_sql(link_sql)
-                            if not success:
-                                errors.append(f"Link {int(lc['start_stop'])}-{int(lc['end_stop'])}: {err}")
-                            done += 1
-                            progress.progress(done / total_ops)
-                        
-                        update_relocation_state(rel['id'], 'COMMITTED', user_id, None, selected_report_date)
-
+                        all_map_items.extend(build_map_items_from_relocations([rel]))
                     
-                    # Commit remeasurements
-                    for r in complete_remeasurements:
-                        status.text(f"Committing link {r['start_code']} → {r['end_code']}...")
-    
-                        curr_ver = get_max_version_link(r['start_code'], r['end_code'])
-                        
-                        # Handle NaN fare distance - keep existing fare distance unchanged
-                        current_fare = r.get('current_fare_distance')
-                        if current_fare is None or pd.isna(current_fare):
-                            fare_dist_sql = 'NULL'
-                        else:
-                            fare_dist_sql = f"{current_fare:.2f}"
-                        
-                        link_sql = f"""
-                        INSERT INTO {SCHEMA_PATH}.BUS_STOP_LINKS_HISTORY (
-                            START_BUS_STOP_CODE, END_BUS_STOP_CODE, EFFECTIVE_DATE, REPORT_DATE, VERSION_NUM,
-                            FARE_DISTANCE_KM, PHYSICAL_DISTANCE_KM, DESCRIPTION_OF_CHANGE, UPDATED_BY, UPDATED_TIMESTAMP
-                        ) VALUES (
-                            {r['start_code']}, {r['end_code']}, '{r['effective_date']}', '{selected_report_date}', {(curr_ver or 0) + 1},
-                            {fare_dist_sql}, {r['new_distance']:.2f},
-                            'Remeasurement of link',
-                            '{user_id}', CURRENT_TIMESTAMP()
-                        )
-                        """
-                        success, err = execute_sql(link_sql)
-                        if not success:
-                            errors.append(f"Link {r['start_code']}-{r['end_code']}: {err}")
-                        else:
-                            update_remeasurement_state(r['id'], 'COMMITTED', user_id, None, selected_report_date)
-                        done += 1
-                        progress.progress(done / total_ops)
-
-                    # Commit service variations
+                    # Add incomplete relocations too (for reference)
+                    incomplete_rel = [r for r in eligible_relocations if not check_relocation_complete(r)[0]]
+                    all_map_items.extend(build_map_items_from_relocations(incomplete_rel))
+                    
+                    # Add service variation new stops
                     for var in complete_vars:
-                        status.text(f"Committing service {var['service_num']}...")
+                        all_map_items.extend(build_map_items_from_service_variation(var))
+                    
+                    for var, _ in incomplete_vars:
+                        all_map_items.extend(build_map_items_from_service_variation(var))
+                    
+                    if all_map_items:
+                        missing_count = sum(1 for item in all_map_items if not item['has_coords'])
                         
-                        route_data = var['route_data']
-                        processed_route = route_data.get('processed_route', [])
-                        new_stops = route_data.get('new_stops', [])
-                        new_links = route_data.get('new_links', [])
+                        col1, col2, col3 = st.columns([1, 1, 2])
+                        col1.metric("Total Stops", len(all_map_items))
+                        col2.metric("Missing Coords", missing_count)
                         
-                        # 1. Create new stops
-                        for stop in new_stops:
-                            stop_code = stop['stop_code']
-                            stop_eff_date = stop.get('effective_date') or var['effective_date']
-                            stop_eff_date_str = stop_eff_date if isinstance(stop_eff_date, str) else f"'{stop_eff_date}'"
+                        with col3:
+                            html_content = generate_map_html(
+                                all_map_items,
+                                title=f"Network Changes - Report {selected_report_date}"
+                            )
                             
-                            # Check if stop already exists (might have been created by another variation)
-                            exists_query = f"SELECT COUNT(*) AS CNT FROM {SCHEMA_PATH}.BUS_STOPS_HISTORY WHERE BUS_STOP_CODE = {stop_code}"
-                            exists = session.sql(exists_query).collect()[0]['CNT'] > 0
+                            st.download_button(
+                                label="📥 Download Combined Map (HTML)",
+                                data=html_content,
+                                file_name=f"network_changes_map_{selected_report_date}.html",
+                                mime="text/html",
+                                help="Download and open in browser to view all changes"
+                            )
+                    else:
+                        st.info("No stops to display on map.")
+                    
+                    # =====================================================================
+                    # COMMIT SECTION
+                    # =====================================================================
+                    st.divider()
+                    st.subheader("✅ Commit")
+                    
+                    st.success(f"**Ready to commit:** {total_ready} change(s)")
+                    st.info(f"""
+                    **Records to be created:**
+                    - {len(complete_relocations)} stop record(s)
+                    - {total_links} link record(s) from relocations
+                    - {len(complete_remeasurements)} link record(s) from remeasurements
+                    - {len(complete_vars)} service variation(s)
+                    - **Total:** {len(complete_relocations) + total_links + len(complete_remeasurements) + len(complete_vars)} change(s)
+                    """)
+                    
+                    # Check for warnings
+                    has_warnings = any(
+                        any(len(lc['warnings']) > 0 for lc in r['link_changes']) 
+                        for r in complete_relocations
+                    )
+                    has_warnings = has_warnings or any(len(r['warnings']) > 0 for r in complete_remeasurements)
+                    
+                    if has_warnings:
+                        st.warning(
+                            "Some relocations and remeasurements have warnings (large distance changes, "
+                            "missing coordinates or missing end dates). Review the warning text in the "
+                            "tabs above before committing."
+                        )
+                        confirm = st.checkbox("I have reviewed the warnings and want to proceed")
+                    else:
+                        confirm = True
+                    
+                    if incomplete_count > 0:
+                        st.warning(f"⚠️ {incomplete_count} relocation(s) are incomplete and will NOT be committed.")
+                    if incomplete_sv_count > 0:
+                        st.warning(f"⚠️ {incomplete_sv_count} service variation(s) are incomplete and will NOT be committed.")
+                    
+                    st.divider()
+                    
+                    if confirm and total_ready > 0:
+                        if st.button("🚀 Commit All Changes", type="primary"):
+                            progress = st.progress(0)
+                            status = st.empty()
                             
-                            if not exists:
-                                lat_sql = f"{stop['latitude']}" if stop.get('latitude') is not None else "NULL"
-                                lon_sql = f"{stop['longitude']}" if stop.get('longitude') is not None else "NULL"
-                                insert_stop_sql = f"""
+                            total_ops = (
+                                sum(1 + len(r['link_changes']) for r in complete_relocations) +
+                                len(complete_remeasurements) +
+                                len(complete_vars)
+                            )
+                            done = 0
+                            errors = []
+                            
+                            # Commit relocations
+                            for rel in complete_relocations:
+                                status.text(f"Committing stop {rel['stop_code']}...")
+                                
+                                curr_ver = get_max_version_bus_stop(rel['stop_code'])
+                                new_ver = curr_ver + 1
+                                
+                                current = rel['current_stop']
+                                has_pids = current.get('HAS_PIDS')
+                                has_light = current.get('HAS_INDICATOR_LIGHT')
+                                has_pids_sql = 'TRUE' if has_pids else 'FALSE' if has_pids is not None and not pd.isna(has_pids) else 'NULL'
+                                has_light_sql = 'TRUE' if has_light else 'FALSE' if has_light is not None and not pd.isna(has_light) else 'NULL'
+                                
+                                stop_sql = f"""
                                 INSERT INTO {SCHEMA_PATH}.BUS_STOPS_HISTORY (
                                     BUS_STOP_CODE, EFFECTIVE_DATE, REPORT_DATE, VERSION_NUM,
-                                    BUS_STOP_NAME, ROAD_NAME, LATITUDE, LONGITUDE,
-                                    DESCRIPTION_OF_CHANGE, UPDATED_BY, UPDATED_TIMESTAMP
+                                    MARKER_ID, BUS_STOP_NAME, ROAD_NAME, LATITUDE, LONGITUDE,
+                                    HAS_PIDS, HAS_INDICATOR_LIGHT, DESCRIPTION_OF_CHANGE, UPDATED_BY, UPDATED_TIMESTAMP
                                 ) VALUES (
-                                    {stop_code}, {stop_eff_date_str}, '{selected_report_date}', 1,
-                                    '{safe_string(stop['stop_name'])}', '{safe_string(stop['road_name'])}',
-                                    {lat_sql}, {lon_sql},
-                                    'New stop created via Service Variation',
+                                    {rel['stop_code']}, '{rel['implementation_date']}', '{selected_report_date}', {new_ver},
+                                    {current['MARKER_ID'] if pd.notna(current.get('MARKER_ID')) else 'NULL'},
+                                    '{safe_string(rel['stop_name'])}', '{safe_string(rel['road_name'])}',
+                                    {rel['new_latitude']}, {rel['new_longitude']},
+                                    {has_pids_sql}, {has_light_sql},
+                                    '{safe_string(format_relocation_description(rel['stop_code'], rel['road_name'], rel['status']))}',
                                     '{user_id}', CURRENT_TIMESTAMP()
                                 )
                                 """
-                                success, err = execute_sql(insert_stop_sql)
+                                success, err = execute_sql(stop_sql)
                                 if not success:
-                                    errors.append(f"New Stop {stop_code}: {err}")
-                        
-                        # 2. Create new links
-                        for link in new_links:
-                            start_code = link['start_code']
-                            end_code = link['end_code']
-                            dist = link['distance']
-                            link_eff_date = link.get('effective_date') or var['effective_date']
-                            link_eff_date_str = link_eff_date if isinstance(link_eff_date, str) else f"'{link_eff_date}'"
+                                    errors.append(f"Stop {rel['stop_code']}: {err}")
+                                done += 1
+                                progress.progress(done / total_ops)
+                                
+                                # Insert link changes
+                                for lc in rel['link_changes']:
+                                    status.text(f"Committing link {int(lc['start_stop'])} → {int(lc['end_stop'])}...")
+                                    
+                                    curr_link_ver = get_max_version_link(int(lc['start_stop']), int(lc['end_stop']))
+                                    
+                                    fare_dist_sql = f"{lc['new_fare_dist']:.2f}" if lc['new_fare_dist'] is not None else "NULL"
+                                    
+                                    link_sql = f"""
+                                    INSERT INTO {SCHEMA_PATH}.BUS_STOP_LINKS_HISTORY (
+                                        START_BUS_STOP_CODE, END_BUS_STOP_CODE, EFFECTIVE_DATE, REPORT_DATE, VERSION_NUM,
+                                        FARE_DISTANCE_KM, PHYSICAL_DISTANCE_KM, DESCRIPTION_OF_CHANGE, UPDATED_BY, UPDATED_TIMESTAMP
+                                    ) VALUES (
+                                        {int(lc['start_stop'])}, {int(lc['end_stop'])}, '{rel['implementation_date']}', '{selected_report_date}', {(curr_link_ver or 0) + 1},
+                                        {fare_dist_sql}, {lc['new_phys_dist']:.2f},
+                                        '{safe_string(format_relocation_description(rel['stop_code'], rel['road_name'], rel['status']))}',
+                                        '{user_id}', CURRENT_TIMESTAMP()
+                                    )
+                                    """
+                                    success, err = execute_sql(link_sql)
+                                    if not success:
+                                        errors.append(f"Link {int(lc['start_stop'])}-{int(lc['end_stop'])}: {err}")
+                                    done += 1
+                                    progress.progress(done / total_ops)
+                                
+                                update_relocation_state(rel['id'], 'COMMITTED', user_id, None, selected_report_date)
+        
                             
-                            # Check if link exists
-                            exists_query = f"""
-                            SELECT COUNT(*) AS CNT FROM {SCHEMA_PATH}.BUS_STOP_LINKS_HISTORY 
-                            WHERE START_BUS_STOP_CODE = {start_code} AND END_BUS_STOP_CODE = {end_code}
-                            """
-                            exists = session.sql(exists_query).collect()[0]['CNT'] > 0
-                            
-                            if not exists:
-                                insert_link_sql = f"""
+                            # Commit remeasurements
+                            for r in complete_remeasurements:
+                                status.text(f"Committing link {r['start_code']} → {r['end_code']}...")
+            
+                                curr_ver = get_max_version_link(r['start_code'], r['end_code'])
+                                
+                                # Handle NaN fare distance - keep existing fare distance unchanged
+                                current_fare = r.get('current_fare_distance')
+                                if current_fare is None or pd.isna(current_fare):
+                                    fare_dist_sql = 'NULL'
+                                else:
+                                    fare_dist_sql = f"{current_fare:.2f}"
+                                
+                                link_sql = f"""
                                 INSERT INTO {SCHEMA_PATH}.BUS_STOP_LINKS_HISTORY (
                                     START_BUS_STOP_CODE, END_BUS_STOP_CODE, EFFECTIVE_DATE, REPORT_DATE, VERSION_NUM,
-                                    PHYSICAL_DISTANCE_KM, DESCRIPTION_OF_CHANGE, UPDATED_BY, UPDATED_TIMESTAMP
+                                    FARE_DISTANCE_KM, PHYSICAL_DISTANCE_KM, DESCRIPTION_OF_CHANGE, UPDATED_BY, UPDATED_TIMESTAMP
                                 ) VALUES (
-                                    {start_code}, {end_code}, {link_eff_date_str}, '{selected_report_date}', 1,
-                                    {dist}, 'New link created via Service Variation',
+                                    {r['start_code']}, {r['end_code']}, '{r['effective_date']}', '{selected_report_date}', {(curr_ver or 0) + 1},
+                                    {fare_dist_sql}, {r['new_distance']:.2f},
+                                    'Remeasurement of link',
                                     '{user_id}', CURRENT_TIMESTAMP()
                                 )
                                 """
-                                success, err = execute_sql(insert_link_sql)
+                                success, err = execute_sql(link_sql)
                                 if not success:
-                                    errors.append(f"New Link {start_code}-{end_code}: {err}")
-                        
-                        # 3. Update Service History (New Version)
-                        # Check if service exists
-                        svc = get_service_by_number_direction(var['service_num'], var['direction'], selected_report_date)
-                        
-                        if svc is not None and not svc.empty:
-                            # Update existing service
-                            svc_id = svc.iloc[0]['SERVICE_INTERNAL_ID']
-                            curr_ver = svc.iloc[0]['VERSION_NUM']
+                                    errors.append(f"Link {r['start_code']}-{r['end_code']}: {err}")
+                                else:
+                                    update_remeasurement_state(r['id'], 'COMMITTED', user_id, None, selected_report_date)
+                                done += 1
+                                progress.progress(done / total_ops)
+        
+                            # Commit service variations
+                            for var in complete_vars:
+                                status.text(f"Committing service {var['service_num']}...")
+                                
+                                route_data = var['route_data']
+                                processed_route = route_data.get('processed_route', [])
+                                new_stops = route_data.get('new_stops', [])
+                                new_links = route_data.get('new_links', [])
+                                
+                                # 1. Create new stops
+                                for stop in new_stops:
+                                    stop_code = stop['stop_code']
+                                    stop_eff_date = stop.get('effective_date') or var['effective_date']
+                                    stop_eff_date_str = stop_eff_date if isinstance(stop_eff_date, str) else f"'{stop_eff_date}'"
+                                    
+                                    # Check if stop already exists (might have been created by another variation)
+                                    exists_query = f"SELECT COUNT(*) AS CNT FROM {SCHEMA_PATH}.BUS_STOPS_HISTORY WHERE BUS_STOP_CODE = {stop_code}"
+                                    exists = session.sql(exists_query).collect()[0]['CNT'] > 0
+                                    
+                                    if not exists:
+                                        lat_sql = f"{stop['latitude']}" if stop.get('latitude') is not None else "NULL"
+                                        lon_sql = f"{stop['longitude']}" if stop.get('longitude') is not None else "NULL"
+                                        insert_stop_sql = f"""
+                                        INSERT INTO {SCHEMA_PATH}.BUS_STOPS_HISTORY (
+                                            BUS_STOP_CODE, EFFECTIVE_DATE, REPORT_DATE, VERSION_NUM,
+                                            BUS_STOP_NAME, ROAD_NAME, LATITUDE, LONGITUDE,
+                                            DESCRIPTION_OF_CHANGE, UPDATED_BY, UPDATED_TIMESTAMP
+                                        ) VALUES (
+                                            {stop_code}, {stop_eff_date_str}, '{selected_report_date}', 1,
+                                            '{safe_string(stop['stop_name'])}', '{safe_string(stop['road_name'])}',
+                                            {lat_sql}, {lon_sql},
+                                            'New stop created via Service Variation',
+                                            '{user_id}', CURRENT_TIMESTAMP()
+                                        )
+                                        """
+                                        success, err = execute_sql(insert_stop_sql)
+                                        if not success:
+                                            errors.append(f"New Stop {stop_code}: {err}")
+                                
+                                # 2. Create new links
+                                for link in new_links:
+                                    start_code = link['start_code']
+                                    end_code = link['end_code']
+                                    dist = link['distance']
+                                    link_eff_date = link.get('effective_date') or var['effective_date']
+                                    link_eff_date_str = link_eff_date if isinstance(link_eff_date, str) else f"'{link_eff_date}'"
+                                    
+                                    # Check if link exists
+                                    exists_query = f"""
+                                    SELECT COUNT(*) AS CNT FROM {SCHEMA_PATH}.BUS_STOP_LINKS_HISTORY 
+                                    WHERE START_BUS_STOP_CODE = {start_code} AND END_BUS_STOP_CODE = {end_code}
+                                    """
+                                    exists = session.sql(exists_query).collect()[0]['CNT'] > 0
+                                    
+                                    if not exists:
+                                        insert_link_sql = f"""
+                                        INSERT INTO {SCHEMA_PATH}.BUS_STOP_LINKS_HISTORY (
+                                            START_BUS_STOP_CODE, END_BUS_STOP_CODE, EFFECTIVE_DATE, REPORT_DATE, VERSION_NUM,
+                                            PHYSICAL_DISTANCE_KM, DESCRIPTION_OF_CHANGE, UPDATED_BY, UPDATED_TIMESTAMP
+                                        ) VALUES (
+                                            {start_code}, {end_code}, {link_eff_date_str}, '{selected_report_date}', 1,
+                                            {dist}, 'New link created via Service Variation',
+                                            '{user_id}', CURRENT_TIMESTAMP()
+                                        )
+                                        """
+                                        success, err = execute_sql(insert_link_sql)
+                                        if not success:
+                                            errors.append(f"New Link {start_code}-{end_code}: {err}")
+                                
+                                # 3. Update Service History (New Version)
+                                # Check if service exists
+                                svc = get_service_by_number_direction(var['service_num'], var['direction'], selected_report_date)
+                                
+                                if svc is not None and not svc.empty:
+                                    # Update existing service
+                                    svc_id = svc.iloc[0]['SERVICE_INTERNAL_ID']
+                                    curr_ver = svc.iloc[0]['VERSION_NUM']
+                                    
+                                    # Create new version of service header
+                                    insert_svc_sql = f"""
+                                    INSERT INTO {SCHEMA_PATH}.BUS_SERVICES_HISTORY (
+                                        SERVICE_INTERNAL_ID, SERVICE_NUM, ACTUAL_SERVICE_NUM,
+                                        DIRECTION, VARIANT, OPERATOR_ID, PACKAGE_ID,
+                                        EFFECTIVE_DATE, REPORT_DATE, VERSION_NUM,
+                                        IS_SERVICE_ACTIVE, DESCRIPTION_OF_CHANGE,
+                                        UPDATED_BY, UPDATED_TIMESTAMP
+                                    )
+                                    SELECT 
+                                        SERVICE_INTERNAL_ID, SERVICE_NUM, ACTUAL_SERVICE_NUM,
+                                        DIRECTION, VARIANT, OPERATOR_ID, PACKAGE_ID,
+                                        '{var['effective_date']}', '{selected_report_date}', {curr_ver + 1},
+                                        TRUE, 'Service Variation',
+                                        '{user_id}', CURRENT_TIMESTAMP()
+                                    FROM {SCHEMA_PATH}.BUS_SERVICES_HISTORY
+                                    WHERE SERVICE_INTERNAL_ID = '{svc_id}'
+                                    AND REPORT_DATE <= '{selected_report_date}'
+                                    QUALIFY ROW_NUMBER() OVER (ORDER BY REPORT_DATE DESC, VERSION_NUM DESC) = 1
+                                    """
+                                    success, err = execute_sql(insert_svc_sql)
+                                    if not success:
+                                        errors.append(f"Service Header {var['service_num']}: {err}")
+                                else:
+                                    # Create new service
+                                    svc_id = str(uuid.uuid4())
+                                    # Assuming standard operator/package for new service (can be enhanced)
+                                    insert_svc_sql = f"""
+                                    INSERT INTO {SCHEMA_PATH}.BUS_SERVICES_HISTORY (
+                                        SERVICE_INTERNAL_ID, SERVICE_NUM, ACTUAL_SERVICE_NUM,
+                                        DIRECTION, VARIANT, OPERATOR_ID, PACKAGE_ID,
+                                        EFFECTIVE_DATE, REPORT_DATE, VERSION_NUM,
+                                        IS_SERVICE_ACTIVE, DESCRIPTION_OF_CHANGE,
+                                        UPDATED_BY, UPDATED_TIMESTAMP
+                                    ) VALUES (
+                                        '{svc_id}', {re.sub('[^0-9]', '', var['service_num'])}, '{var['service_num']}',
+                                        {var['direction']}, 1, 16, NULL,
+                                        '{var['effective_date']}', '{selected_report_date}', 1,
+                                        TRUE, 'New Service',
+                                        '{user_id}', CURRENT_TIMESTAMP()
+                                    )
+                                    """
+                                    success, err = execute_sql(insert_svc_sql)
+                                    if not success:
+                                        errors.append(f"New Service Header {var['service_num']}: {err}")
+        
+                                # 4. Insert Route Records
+                                # First, deactivate old route records for this service effective from this date
+                                # (Actually, we just insert new records with higher report date/version logic handled by views)
+                                
+                                for route_stop in processed_route:
+                                    seq = route_stop['sequence']
+                                    stop_code = route_stop['stop_code']
+                                    fare_stage = 1 # Default or calculate
+                                    
+                                    insert_route_sql = f"""
+                                    INSERT INTO {SCHEMA_PATH}.SERVICE_ROUTE_HISTORY (
+                                        SERVICE_INTERNAL_ID, SEQUENCE_NUM, BUS_STOP_CODE,
+                                        FARE_STAGE, ACTIVE_FLAG,
+                                        EFFECTIVE_DATE, REPORT_DATE,
+                                        DESCRIPTION_OF_CHANGE, UPDATED_BY, UPDATED_TIMESTAMP
+                                    ) VALUES (
+                                        '{svc_id}', {seq}, {stop_code},
+                                        {fare_stage}, TRUE,
+                                        '{var['effective_date']}', '{selected_report_date}',
+                                        'Service Variation',
+                                        '{user_id}', CURRENT_TIMESTAMP()
+                                    )
+                                    """
+                                    success, err = execute_sql(insert_route_sql)
+                                    if not success:
+                                        errors.append(f"Route Seq {seq}: {err}")
+                                
+                                update_service_variation_state(var['id'], 'COMMITTED', user_id, None, selected_report_date)
+                                done += 1
+                                progress.progress(done / total_ops)
                             
-                            # Create new version of service header
-                            insert_svc_sql = f"""
-                            INSERT INTO {SCHEMA_PATH}.BUS_SERVICES_HISTORY (
-                                SERVICE_INTERNAL_ID, SERVICE_NUM, ACTUAL_SERVICE_NUM,
-                                DIRECTION, VARIANT, OPERATOR_ID, PACKAGE_ID,
-                                EFFECTIVE_DATE, REPORT_DATE, VERSION_NUM,
-                                IS_SERVICE_ACTIVE, DESCRIPTION_OF_CHANGE,
-                                UPDATED_BY, UPDATED_TIMESTAMP
-                            )
-                            SELECT 
-                                SERVICE_INTERNAL_ID, SERVICE_NUM, ACTUAL_SERVICE_NUM,
-                                DIRECTION, VARIANT, OPERATOR_ID, PACKAGE_ID,
-                                '{var['effective_date']}', '{selected_report_date}', {curr_ver + 1},
-                                TRUE, 'Service Variation',
-                                '{user_id}', CURRENT_TIMESTAMP()
-                            FROM {SCHEMA_PATH}.BUS_SERVICES_HISTORY
-                            WHERE SERVICE_INTERNAL_ID = '{svc_id}'
-                            AND REPORT_DATE <= '{selected_report_date}'
-                            QUALIFY ROW_NUMBER() OVER (ORDER BY REPORT_DATE DESC, VERSION_NUM DESC) = 1
-                            """
-                            success, err = execute_sql(insert_svc_sql)
-                            if not success:
-                                errors.append(f"Service Header {var['service_num']}: {err}")
-                        else:
-                            # Create new service
-                            svc_id = str(uuid.uuid4())
-                            # Assuming standard operator/package for new service (can be enhanced)
-                            insert_svc_sql = f"""
-                            INSERT INTO {SCHEMA_PATH}.BUS_SERVICES_HISTORY (
-                                SERVICE_INTERNAL_ID, SERVICE_NUM, ACTUAL_SERVICE_NUM,
-                                DIRECTION, VARIANT, OPERATOR_ID, PACKAGE_ID,
-                                EFFECTIVE_DATE, REPORT_DATE, VERSION_NUM,
-                                IS_SERVICE_ACTIVE, DESCRIPTION_OF_CHANGE,
-                                UPDATED_BY, UPDATED_TIMESTAMP
-                            ) VALUES (
-                                '{svc_id}', {re.sub('[^0-9]', '', var['service_num'])}, '{var['service_num']}',
-                                {var['direction']}, 1, 16, NULL,
-                                '{var['effective_date']}', '{selected_report_date}', 1,
-                                TRUE, 'New Service',
-                                '{user_id}', CURRENT_TIMESTAMP()
-                            )
-                            """
-                            success, err = execute_sql(insert_svc_sql)
-                            if not success:
-                                errors.append(f"New Service Header {var['service_num']}: {err}")
-
-                        # 4. Insert Route Records
-                        # First, deactivate old route records for this service effective from this date
-                        # (Actually, we just insert new records with higher report date/version logic handled by views)
-                        
-                        for route_stop in processed_route:
-                            seq = route_stop['sequence']
-                            stop_code = route_stop['stop_code']
-                            fare_stage = 1 # Default or calculate
+                            status.empty()
                             
-                            insert_route_sql = f"""
-                            INSERT INTO {SCHEMA_PATH}.SERVICE_ROUTE_HISTORY (
-                                SERVICE_INTERNAL_ID, SEQUENCE_NUM, BUS_STOP_CODE,
-                                FARE_STAGE, ACTIVE_FLAG,
-                                EFFECTIVE_DATE, REPORT_DATE,
-                                DESCRIPTION_OF_CHANGE, UPDATED_BY, UPDATED_TIMESTAMP
-                            ) VALUES (
-                                '{svc_id}', {seq}, {stop_code},
-                                {fare_stage}, TRUE,
-                                '{var['effective_date']}', '{selected_report_date}',
-                                'Service Variation',
-                                '{user_id}', CURRENT_TIMESTAMP()
-                            )
-                            """
-                            success, err = execute_sql(insert_route_sql)
-                            if not success:
-                                errors.append(f"Route Seq {seq}: {err}")
-                        
-                        update_service_variation_state(var['id'], 'COMMITTED', user_id, None, selected_report_date)
-                        done += 1
-                        progress.progress(done / total_ops)
-                    
-                    status.empty()
-                    
-                    if errors:
-                        st.error("Some errors occurred:")
-                        for e in errors:
-                            st.write(f"- {e}")
-                    else:
-                        st.success(f"✅ Successfully committed {total_ready} change(s)!")
-                        st.balloons()
-                        st.rerun()
+                            if errors:
+                                st.error("Some errors occurred:")
+                                for e in errors:
+                                    st.write(f"- {e}")
+                            else:
+                                st.success(f"✅ Successfully committed {total_ready} change(s)!")
+                                st.balloons()
+                                st.rerun()
                         
 # -----------------------------------------------------------------------------
 # 12. ADMIN MODE
 # -----------------------------------------------------------------------------
-if app_mode in ["🔒 Admin", "🔓 Admin"]:
-    st.title("🔧 Admin Mode")
-    
-    if not st.session_state.admin_unlocked:
-        # Show locked state
-        st.markdown("""
-        <div style="
-            text-align: center; 
-            padding: 60px 20px; 
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            border-radius: 16px;
-            color: white;
-            margin: 40px 0;
-        ">
-            <div style="font-size: 80px; margin-bottom: 20px;">🔒</div>
-            <h2 style="margin: 0 0 10px 0;">Admin Access Required</h2>
-            <p style="opacity: 0.9; margin: 0;">Enter the password in the sidebar to unlock admin features.</p>
-        </div>
-        """, unsafe_allow_html=True)
-        
-        st.info("💡 Admin mode allows direct database editing. Use with caution.")
-        
-        # Show what's available when unlocked
-        with st.expander("What can I do in Admin mode?"):
-            st.markdown("""
-            **Admin mode provides direct access to:**
-            
-            | Entity | Capabilities |
-            |--------|--------------|
-            | 🚏 **Stops** | View, search, add new, edit existing |
-            | 🔗 **Links** | View, search, add new, edit existing |
-            | 🚌 **Services** | View, search, add new, edit existing |
-            | 🛤️ **Routes** | View, edit, bulk upload |
-            
-            **⚠️ Warning:** Direct edits bypass normal validation and workflow. 
-            Changes are immediately written to the database.
-            """)
-    
+if app_mode == "Admin":
+    if st.session_state.user["role"] != "admin":
+        st.warning("Access denied. You do not have permission to use Admin mode.")
     else:
-        # Show unlocked admin interface
+        st.title("🔧 Admin Mode")
         st.warning("⚠️ **Direct Database Access** - Changes bypass validation. Use carefully!")
-        
+
+        # =====================================================================
+        # USER MANAGEMENT (admin only)
+        # =====================================================================
+        if admin_entity == "User management":
+            from auth import list_users, create_user, update_user_role, set_password, VALID_ROLES
+            st.subheader("👥 User management")
+            tab_list, tab_add, tab_edit = st.tabs(["📋 List users", "➕ Add user", "✏️ Edit user"])
+            with tab_list:
+                users = list_users(session)
+                if not users:
+                    st.info("No users yet.")
+                else:
+                    import pandas as pd
+                    df_u = pd.DataFrame(users)
+                    st.dataframe(df_u, hide_index=True, use_container_width=True)
+            with tab_add:
+                with st.form("add_user_form"):
+                    new_username = st.text_input("Username")
+                    new_password = st.text_input("Password", type="password")
+                    new_role = st.selectbox("Role", options=list(VALID_ROLES))
+                    if st.form_submit_button("Add user"):
+                        err = create_user(session, new_username.strip(), new_password, new_role, created_by=user_id)
+                        if err:
+                            st.error(err)
+                        else:
+                            st.success(f"User **{new_username}** created with role **{new_role}**.")
+                            st.rerun()
+            with tab_edit:
+                if not users:
+                    st.caption("No users to edit.")
+                else:
+                    edit_username = st.selectbox("User", options=[u["username"] for u in users], key="edit_user_select")
+                    if edit_username:
+                        new_role_edit = st.selectbox("New role", options=list(VALID_ROLES), key="edit_role")
+                        if st.button("Update role", key="update_role_btn"):
+                            err = update_user_role(session, edit_username, new_role_edit)
+                            if err:
+                                st.error(err)
+                            else:
+                                st.success(f"Role for **{edit_username}** set to **{new_role_edit}**.")
+                                st.rerun()
+                        st.divider()
+                        with st.form("reset_password_form"):
+                            new_pw = st.text_input("New password", type="password", key="new_pw_edit")
+                            if st.form_submit_button("Reset password"):
+                                if not new_pw:
+                                    st.error("Enter a new password.")
+                                else:
+                                    err = set_password(session, edit_username, new_pw)
+                                    if err:
+                                        st.error(err)
+                                    else:
+                                        st.success(f"Password for **{edit_username}** has been reset.")
+                                        st.rerun()
+
         # =====================================================================
         # STOPS ADMIN
         # =====================================================================
-        if admin_entity == "Stops":
+        elif admin_entity == "Stops":
             st.subheader("🚏 Stops - Direct Editor")
             
             tab_view, tab_add, tab_edit = st.tabs(["📋 View/Search", "➕ Add New", "✏️ Edit Existing"])
